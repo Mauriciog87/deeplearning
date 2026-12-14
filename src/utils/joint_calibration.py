@@ -3,7 +3,6 @@ from numbers import Integral
 from copy import deepcopy
 
 import numpy as np
-from scipy.special import logsumexp
 
 from src.probabilities import validate_probabilities
 from src.settlement import validate_number
@@ -30,7 +29,7 @@ class JointCalibrationMonitor:
 
     @property
     def log_evidence(self):
-        return float(logsumexp(self._log_evidence) - log(self.runs))
+        return float(np.logaddexp.reduce(self._log_evidence) - log(self.runs))
 
     def update(self, probabilities, actual, *, event_id):
         actual = validate_number(actual)

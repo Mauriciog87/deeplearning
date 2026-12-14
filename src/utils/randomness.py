@@ -1,12 +1,12 @@
 from dataclasses import dataclass, field
-from math import erfc, log, sqrt
+from math import log
 from typing import Dict, List, Optional
 
 import numpy as np
-from scipy import stats
 
 from src.utils.multiple_testing import false_discovery_control
 from src.utils.randomization import uniformity_test, permutation_pvalue, transition_statistic
+from src.utils.temporal_statistics import binary_runs_test
 from src.settlement import validate_number
 
 
@@ -26,7 +26,7 @@ class RandomnessTestResult:
     status: str
     q_value: Optional[float] = None
     fdr_significant: bool = False
-    details: Dict[str, float] = field(default_factory=dict)
+    details: Dict[str, float | str] = field(default_factory=dict)
 
 
 @dataclass
@@ -74,7 +74,8 @@ def analyze_randomness(
     _apply_fdr(report.tests, alpha, fdr_method)
     report.warnings.append(f'Resampling seed={seed}, resamples={resamples}; FDR={fdr_method.upper()}. Permutations assume exchangeability (IID outcomes under the null).')
     dependence = any(result.fdr_significant for result in report.tests
-                     if result.name in ('serial_correlation', 'transition_chi_square', 'markov_lag_scan'))
+                     if result.name.startswith('runs_')
+                     or result.name in ('serial_correlation', 'transition_chi_square', 'markov_lag_scan'))
     if dependence:
         report.warnings.append('Dependence detected: drift is exploratory; IID permutations do not establish significance under general stationary dependence.')
         for result in report.tests:
@@ -132,7 +133,7 @@ def _uniformity_test(numbers, alpha, resamples=9999, seed=42):
         return _skipped('uniformity_chi_square')
     statistic, p_value, method = uniformity_test(numbers, resamples, seed)
     return _result('uniformity_chi_square', statistic, p_value, alpha,
-                   {'method': method, 'resamples': resamples if len(numbers) < 185 else 0, 'seed': seed})
+                   {'method': method, 'resamples': resamples if method == 'multinomial Monte Carlo' else 0, 'seed': seed})
 
 
 def _runs_tests(numbers: List[int], alpha: float) -> List[RandomnessTestResult]:
@@ -152,28 +153,8 @@ def _runs_test(name: str, labels: List[int], alpha: float) -> RandomnessTestResu
     if zeros == 0 or ones == 0:
         return _skipped(name)
 
-    runs = 1 + sum(1 for index in range(1, len(labels)) if labels[index] != labels[index - 1])
-    total = zeros + ones
-    expected = 1.0 + (2.0 * zeros * ones) / total
-    variance = (
-        2.0 * zeros * ones * (2.0 * zeros * ones - total)
-    ) / ((total ** 2) * (total - 1.0))
-    if variance <= 0.0:
-        return _skipped(name)
-    z_score = (runs - expected) / sqrt(variance)
-    p_value = erfc(abs(z_score) / sqrt(2.0))
-    return _result(
-        name,
-        float(z_score),
-        float(p_value),
-        alpha,
-        {
-            "runs": float(runs),
-            "expected_runs": float(expected),
-            "zeros": float(zeros),
-            "ones": float(ones),
-        },
-    )
+    test = binary_runs_test(labels)
+    return _result(name, test.pop('z_score'), test.pop('p_value'), alpha, test)
 
 
 def _serial_correlation_test(numbers, alpha, resamples=9999, seed=42):
@@ -277,7 +258,7 @@ def _result(
     statistic: float,
     p_value: Optional[float],
     alpha: float,
-    details: Optional[Dict[str, float]] = None,
+    details: Optional[Dict[str, float | str]] = None,
 ) -> RandomnessTestResult:
     status = "skip" if p_value is None else ("reject" if p_value < alpha else "pass")
     return RandomnessTestResult(

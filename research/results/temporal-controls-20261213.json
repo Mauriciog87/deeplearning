@@ -1,0 +1,468 @@
+{
+  "schema_version": 1,
+  "seed": 20261213,
+  "trials_per_case": 50,
+  "prefix": 600,
+  "test_size": 300,
+  "case_order": [
+    "uniform",
+    "fixed_bias",
+    "repeat_03",
+    "repeat_10",
+    "repeat_30"
+  ],
+  "copy_probability": {
+    "repeat_03": 0.03,
+    "repeat_10": 0.1,
+    "repeat_30": 0.3
+  },
+  "fixed_bias": {
+    "number": 7,
+    "p": 0.15
+  },
+  "runtime": {
+    "python": "3.12.14",
+    "numpy": "2.3.5",
+    "device": "cpu"
+  },
+  "sources_sha256_lf": {
+    "scripts/run_temporal_controls.py": "77adc65cf844df216429610d31ebeec3a4834c006442e7096ae28621721e176d",
+    "src/utils/temporal_controls.py": "3324ba29c691ae07efe4ad3c8ceb5d91c90980ba8bad4be33be8ff9627ea753d",
+    "src/settlement.py": "c0bea39c406887218df1fd9880c30533cbb4f4a290f9124a69724b5db5ebb594"
+  },
+  "design": "Independent SeedSequence([seed, case_index, trial]) streams. Methods share test labels. Repetition and Markov parameters freeze after the prefix. Frequency updates after scoring.",
+  "interpretation": "Means, sample SD and paired standard errors across independent trials. Delta = method minus fair. Lower log loss and Brier, higher Top-1 are better. Synthetic sensitivity checks only. No claim about real wheels.",
+  "summary": {
+    "uniform": {
+      "fair": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.610917913,
+          "sd": 0.0,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        },
+        "brier": {
+          "mean": 0.972972973,
+          "sd": 0.0,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        },
+        "top_1": {
+          "mean": 0.026133333,
+          "sd": 0.009532377,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        }
+      },
+      "frequency": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.63549144,
+          "sd": 0.011529838,
+          "paired_delta_vs_fair": 0.024573527,
+          "paired_se": 0.001630565
+        },
+        "brier": {
+          "mean": 0.974277525,
+          "sd": 0.000617729,
+          "paired_delta_vs_fair": 0.001304552,
+          "paired_se": 8.736e-05
+        },
+        "top_1": {
+          "mean": 0.0272,
+          "sd": 0.009928543,
+          "paired_delta_vs_fair": 0.001066667,
+          "paired_se": 0.0019644
+        }
+      },
+      "repetition": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.611684123,
+          "sd": 0.002649313,
+          "paired_delta_vs_fair": 0.00076621,
+          "paired_se": 0.000374669
+        },
+        "brier": {
+          "mean": 0.973008899,
+          "sd": 0.000140989,
+          "paired_delta_vs_fair": 3.5926e-05,
+          "paired_se": 1.9939e-05
+        },
+        "top_1": {
+          "mean": 0.0272,
+          "sd": 0.008712074,
+          "paired_delta_vs_fair": 0.001066667,
+          "paired_se": 0.001282854
+        }
+      },
+      "markov": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.695515198,
+          "sd": 0.023150248,
+          "paired_delta_vs_fair": 0.084597285,
+          "paired_se": 0.003273939
+        },
+        "brier": {
+          "mean": 0.97861742,
+          "sd": 0.001449805,
+          "paired_delta_vs_fair": 0.005644447,
+          "paired_se": 0.000205033
+        },
+        "top_1": {
+          "mean": 0.025133333,
+          "sd": 0.008811711,
+          "paired_delta_vs_fair": -0.001,
+          "paired_se": 0.001815154
+        }
+      }
+    },
+    "fixed_bias": {
+      "fair": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.610917913,
+          "sd": 0.0,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        },
+        "brier": {
+          "mean": 0.972972973,
+          "sd": 0.0,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        },
+        "top_1": {
+          "mean": 0.0236,
+          "sd": 0.00991666,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        }
+      },
+      "frequency": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.48587037,
+          "sd": 0.034683606,
+          "paired_delta_vs_fair": -0.125047543,
+          "paired_se": 0.004905003
+        },
+        "brier": {
+          "mean": 0.958175456,
+          "sd": 0.004376973,
+          "paired_delta_vs_fair": -0.014797517,
+          "paired_se": 0.000618998
+        },
+        "top_1": {
+          "mean": 0.150933333,
+          "sd": 0.017600247,
+          "paired_delta_vs_fair": 0.127333333,
+          "paired_se": 0.003128394
+        }
+      },
+      "repetition": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.607524212,
+          "sd": 0.006873418,
+          "paired_delta_vs_fair": -0.003393701,
+          "paired_se": 0.000972048
+        },
+        "brier": {
+          "mean": 0.972758777,
+          "sd": 0.000504644,
+          "paired_delta_vs_fair": -0.000214196,
+          "paired_se": 7.1367e-05
+        },
+        "top_1": {
+          "mean": 0.0412,
+          "sd": 0.012284607,
+          "paired_delta_vs_fair": 0.0176,
+          "paired_se": 0.002235642
+        }
+      },
+      "markov": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.584984324,
+          "sd": 0.040156974,
+          "paired_delta_vs_fair": -0.025933589,
+          "paired_se": 0.005679054
+        },
+        "brier": {
+          "mean": 0.969276527,
+          "sd": 0.003282543,
+          "paired_delta_vs_fair": -0.003696446,
+          "paired_se": 0.000464222
+        },
+        "top_1": {
+          "mean": 0.099466667,
+          "sd": 0.019522183,
+          "paired_delta_vs_fair": 0.075866667,
+          "paired_se": 0.003058848
+        }
+      }
+    },
+    "repeat_03": {
+      "fair": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.610917913,
+          "sd": 0.0,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        },
+        "brier": {
+          "mean": 0.972972973,
+          "sd": 0.0,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        },
+        "top_1": {
+          "mean": 0.0296,
+          "sd": 0.010934561,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        }
+      },
+      "frequency": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.63259181,
+          "sd": 0.013528067,
+          "paired_delta_vs_fair": 0.021673897,
+          "paired_se": 0.001913158
+        },
+        "brier": {
+          "mean": 0.974112009,
+          "sd": 0.000701942,
+          "paired_delta_vs_fair": 0.001139036,
+          "paired_se": 9.927e-05
+        },
+        "top_1": {
+          "mean": 0.025466667,
+          "sd": 0.008774318,
+          "paired_delta_vs_fair": -0.004133333,
+          "paired_se": 0.00203943
+        }
+      },
+      "repetition": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.600989643,
+          "sd": 0.011394439,
+          "paired_delta_vs_fair": -0.00992827,
+          "paired_se": 0.001611417
+        },
+        "brier": {
+          "mean": 0.972320965,
+          "sd": 0.000951951,
+          "paired_delta_vs_fair": -0.000652008,
+          "paired_se": 0.000134626
+        },
+        "top_1": {
+          "mean": 0.053733333,
+          "sd": 0.013762481,
+          "paired_delta_vs_fair": 0.024133333,
+          "paired_se": 0.002246812
+        }
+      },
+      "markov": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.684771532,
+          "sd": 0.023607068,
+          "paired_delta_vs_fair": 0.07385362,
+          "paired_se": 0.003338544
+        },
+        "brier": {
+          "mean": 0.977836254,
+          "sd": 0.001540069,
+          "paired_delta_vs_fair": 0.004863281,
+          "paired_se": 0.000217799
+        },
+        "top_1": {
+          "mean": 0.029333333,
+          "sd": 0.008384199,
+          "paired_delta_vs_fair": -0.000266667,
+          "paired_se": 0.001649132
+        }
+      }
+    },
+    "repeat_10": {
+      "fair": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.610917913,
+          "sd": 0.0,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        },
+        "brier": {
+          "mean": 0.972972973,
+          "sd": 0.0,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        },
+        "top_1": {
+          "mean": 0.027333333,
+          "sd": 0.009920317,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        }
+      },
+      "frequency": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.634780718,
+          "sd": 0.012702638,
+          "paired_delta_vs_fair": 0.023862805,
+          "paired_se": 0.001796424
+        },
+        "brier": {
+          "mean": 0.974224264,
+          "sd": 0.000673523,
+          "paired_delta_vs_fair": 0.001251291,
+          "paired_se": 9.5251e-05
+        },
+        "top_1": {
+          "mean": 0.026933333,
+          "sd": 0.008672421,
+          "paired_delta_vs_fair": -0.0004,
+          "paired_se": 0.001835997
+        }
+      },
+      "repetition": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.511067766,
+          "sd": 0.03008261,
+          "paired_delta_vs_fair": -0.099850147,
+          "paired_se": 0.004254323
+        },
+        "brier": {
+          "mean": 0.963034468,
+          "sd": 0.003781238,
+          "paired_delta_vs_fair": -0.009938505,
+          "paired_se": 0.000534748
+        },
+        "top_1": {
+          "mean": 0.126266667,
+          "sd": 0.018115778,
+          "paired_delta_vs_fair": 0.098933333,
+          "paired_se": 0.003149258
+        }
+      },
+      "markov": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.632513389,
+          "sd": 0.036212364,
+          "paired_delta_vs_fair": 0.021595476,
+          "paired_se": 0.005121202
+        },
+        "brier": {
+          "mean": 0.973803982,
+          "sd": 0.002597487,
+          "paired_delta_vs_fair": 0.000831009,
+          "paired_se": 0.00036734
+        },
+        "top_1": {
+          "mean": 0.061866667,
+          "sd": 0.017524327,
+          "paired_delta_vs_fair": 0.034533333,
+          "paired_se": 0.002853585
+        }
+      }
+    },
+    "repeat_30": {
+      "fair": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.610917913,
+          "sd": 0.0,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        },
+        "brier": {
+          "mean": 0.972972973,
+          "sd": 0.0,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        },
+        "top_1": {
+          "mean": 0.0272,
+          "sd": 0.014433521,
+          "paired_delta_vs_fair": 0.0,
+          "paired_se": 0.0
+        }
+      },
+      "frequency": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.629942332,
+          "sd": 0.02110248,
+          "paired_delta_vs_fair": 0.019024419,
+          "paired_se": 0.002984341
+        },
+        "brier": {
+          "mean": 0.973954291,
+          "sd": 0.001198719,
+          "paired_delta_vs_fair": 0.000981318,
+          "paired_se": 0.000169525
+        },
+        "top_1": {
+          "mean": 0.031533333,
+          "sd": 0.01377187,
+          "paired_delta_vs_fair": 0.004333333,
+          "paired_se": 0.002951229
+        }
+      },
+      "repetition": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.050180179,
+          "sd": 0.071112617,
+          "paired_delta_vs_fair": -0.560737734,
+          "paired_se": 0.010056843
+        },
+        "brier": {
+          "mean": 0.882084975,
+          "sd": 0.015373227,
+          "paired_delta_vs_fair": -0.090887998,
+          "paired_se": 0.002174103
+        },
+        "top_1": {
+          "mean": 0.325066667,
+          "sd": 0.024837248,
+          "paired_delta_vs_fair": 0.297866667,
+          "paired_se": 0.003706659
+        }
+      },
+      "markov": {
+        "observations": 15000,
+        "log_loss": {
+          "mean": 3.28966658,
+          "sd": 0.050808279,
+          "paired_delta_vs_fair": -0.321251333,
+          "paired_se": 0.007185376
+        },
+        "brier": {
+          "mean": 0.934459145,
+          "sd": 0.006932361,
+          "paired_delta_vs_fair": -0.038513828,
+          "paired_se": 0.000980384
+        },
+        "top_1": {
+          "mean": 0.278933333,
+          "sd": 0.029649808,
+          "paired_delta_vs_fair": 0.251733333,
+          "paired_se": 0.004663984
+        }
+      }
+    }
+  },
+  "dataset_sha256": "a3dd7f0e7a8a55a202df65e6eef930e27a7a385bdab55a22aaf0b394a7932106"
+}

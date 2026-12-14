@@ -10,7 +10,8 @@ import numpy as np
 
 import roulette_cli
 from src.utils.recalibration import ProbabilityCalibrator
-from src.utils.research_benchmark import ResearchConfig, SCENARIOS, generate_scenario, run_research_benchmark, run_research_trial
+from src.utils.research_benchmark import (ResearchConfig, SCENARIOS, format_research_report, generate_scenario,
+                                          run_research_benchmark, run_research_trial, summarize_research_trials)
 
 
 class ResearchBenchmarkTests(unittest.TestCase):
@@ -69,7 +70,30 @@ class ResearchBenchmarkTests(unittest.TestCase):
         self.assertIn('censors', result['summary']['abrupt_bias']['detectors']['pit']['delay_interpretation'])
         self.assertIsNone(uniform['policies']['pass']['roi']['mean'])
         self.assertIn('src/utils/research_benchmark.py', result['manifest']['source_sha256'])
+        self.assertIn('src/utils/temporal_controls.py', result['manifest']['source_sha256'])
+        for name in ('markov', 'repetition'):
+            self.assertEqual(uniform['forecast_coverage'][name]['observations'], 40)
+            self.assertEqual(uniform['forecasts'][name]['paired_brier_delta_vs_fair']['trials'], 2)
+            self.assertEqual(result['trials'][0]['forecast_observations'][name], 20)
+        self.assertEqual(uniform['forecasts']['fair']['paired_log_loss_delta_vs_fair']['mean'], 0)
         json.dumps(result, allow_nan=False)
+
+    def test_missing_methods_and_early_alarms_remain_visible(self):
+        config = ResearchConfig(trials=2, observations=20, reference_size=20, calibration_size=20,
+                                scenarios=('abrupt_bias',), learned_models=('extra_trees',))
+        unavailable = {'extra_trees': {'status': 'unavailable', 'reason': 'missing dependency'}}
+        with patch('src.utils.research_benchmark._fit_learned_forecasts', return_value=({}, unavailable)):
+            result = run_research_benchmark(config)
+        for trial, alarm in zip(result['trials'], (10, 11)):
+            self.assertEqual(trial['forecast_observations']['extra_trees'], 0)
+            trial['detectors']['multinomial']['result']['alarm_at'] = alarm
+        result['summary'] = summarize_research_trials(result['trials'], config)
+        summary = result['summary']['abrupt_bias']
+        self.assertEqual(summary['forecast_coverage']['extra_trees']['missing_trials'], [0, 1])
+        self.assertNotIn('extra_trees', summary['forecasts'])
+        output = format_research_report(result)
+        self.assertIn('early 1 | post-change 1/2', output)
+        self.assertIn('extra_trees coverage 0/40 | WARNING missing trials [0, 1]', output)
 
     def test_cli_exports_results_without_accessing_the_database(self):
         with tempfile.TemporaryDirectory() as folder:

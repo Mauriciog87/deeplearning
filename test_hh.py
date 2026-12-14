@@ -9,8 +9,9 @@ import os
 import numpy as np
 from collections import defaultdict
 
-from src.environment import RouletteEnv, RouletteEnvNearMissFlat
-from src.agents import HyperHeuristicAgent, DQNHyperHeuristic, LLHType
+from compare_agents import AgentWrapper, replay_episode, run_episode as run_candidate
+from src.agents import HyperHeuristicAgent, DQNHyperHeuristic
+from src.episode_seeds import episode_seed
 
 
 def parse_args():
@@ -30,7 +31,7 @@ def parse_args():
     parser.add_argument('--base-bet', type=float, default=1.0,
                         help='Base bet amount')
     parser.add_argument('--use-near-miss', action='store_true',
-                        help='Use near-miss enhanced environment')
+                        help='Enable near-miss diagnostics. The HH input remains five features.')
     parser.add_argument('--compare-random', action='store_true',
                         help='Compare with random agent')
     parser.add_argument('--seed', type=int, default=42,
@@ -42,83 +43,28 @@ def parse_args():
 
 
 def run_episode(agent, env, max_steps, explore=False, seed=42):
-    """Run a single episode and return metrics."""
-    obs, info = env.reset(seed=seed)
-    agent.reset_episode()
-    
-    total_reward = 0.0
-    wins = 0
-    losses = 0
-    llh_usage = defaultdict(int)
-    llh_rewards = defaultdict(list)
-    
-    for step in range(max_steps):
-        llh = agent.select_llh(explore=explore)
-        action, bet = agent.select_action(explore=explore)
-        
-        llh_usage[llh] += 1
-        
-        obs, reward, term, trunc, info = env.step(action, stake=bet)
-        outcome = info['winning_number']
-        
-        llh_rewards[llh].append(reward)
-        
-        # Update agent state (but no learning during test)
-        agent.update(outcome, action, reward, learn=False, terminated=term, truncated=trunc)
-        
-        total_reward += reward
-        if reward > 0:
-            wins += 1
-        elif reward < 0:
-            losses += 1
-        
-        if term or trunc or agent.bankroll <= 0:
-            break
-    
-    return {
-        'reward': total_reward,
-        'wins': wins,
-        'losses': losses,
-        'final_bankroll': agent.bankroll,
-        'steps': step + 1,
-        'llh_usage': dict(llh_usage),
-        'llh_rewards': {k: sum(v) for k, v in llh_rewards.items()},
-        'bankrupt': agent.bankroll <= 0,
-    }
+    """Run a standalone episode with a supplied environment seed."""
+    wrapper = AgentWrapper('HH', 'hh', agent, initial_bankroll=agent.initial_bankroll,
+                           base_bet=agent.base_bet, explore=explore)
+    return run_candidate(wrapper, env, max_steps, seed, policy_seed=episode_seed(seed, 'test', 0, 'policy'))
 
 
 def run_random_episode(env, max_steps, initial_bankroll, base_bet, seed=42):
-    """Run episode with random action selection for comparison."""
-    obs, info = env.reset(seed=seed)
-    rng = np.random.default_rng(seed)
-    bankroll = initial_bankroll
-    total_reward = 0.0
-    wins = 0
-    losses = 0
-    
-    for step in range(max_steps):
-        action = int(rng.choice(np.flatnonzero(env.get_action_mask())))
-        
-        obs, reward, term, trunc, info = env.step(action)
-        bankroll += reward
-        total_reward += reward
-        
-        if reward > 0:
-            wins += 1
-        elif reward < 0:
-            losses += 1
-        
-        if term or trunc or bankroll <= 0:
-            break
-    
-    return {
-        'reward': total_reward,
-        'wins': wins,
-        'losses': losses,
-        'final_bankroll': bankroll,
-        'steps': step + 1,
-        'bankrupt': bankroll <= 0,
-    }
+    """Use a separate stream for random actions even in standalone comparisons."""
+    wrapper = AgentWrapper('Random', 'random', initial_bankroll=initial_bankroll, base_bet=base_bet)
+    return run_candidate(wrapper, env, max_steps, seed, policy_seed=episode_seed(seed, 'test', 0, 'policy'))
+
+
+def format_win_rate(wins, losses):
+    return f'{wins / (wins + losses):.1%}' if wins + losses else 'N/A'
+
+
+def print_coverage(rows):
+    total = sum(row['evaluated_steps'] for row in rows)
+    passive = sum(row['post_terminal_passes'] for row in rows)
+    stake = sum(row['total_stake'] for row in rows)
+    print(f"  Active spins:     {total - passive}/{total} ({passive} post-terminal PASS)")
+    print(f"  Total staked:     {stake:.2f}")
 
 
 def print_llh_analysis(all_results):
@@ -150,8 +96,8 @@ def main():
     configure_console()
     args = parse_args()
     
-    if args.seed is not None:
-        np.random.seed(args.seed)
+    if args.episodes < 1 or args.max_steps < 1:
+        raise ValueError('Episode and step counts must be positive')
     
     # Load agent
     if not os.path.exists(args.model):
@@ -168,7 +114,7 @@ def main():
     agent.initial_bankroll = args.initial_bankroll
     agent.base_bet = args.base_bet
     
-    # Create environment
+    from src.environment import RouletteEnv, RouletteEnvNearMissFlat
     if args.use_near_miss:
         env = RouletteEnvNearMissFlat(initial_bankroll=args.initial_bankroll, bet_size=args.base_bet, max_steps=args.max_steps)
     else:
@@ -187,10 +133,18 @@ def main():
     
     # Run evaluation
     all_results = []
-    
+    random_results = []
+    candidates = [AgentWrapper('HH', 'hh', agent, initial_bankroll=args.initial_bankroll, base_bet=args.base_bet)]
+    if args.compare_random:
+        candidates.append(AgentWrapper('Random', 'random', initial_bankroll=args.initial_bankroll,
+                                       base_bet=args.base_bet))
+
     for ep in range(1, args.episodes + 1):
-        result = run_episode(agent, env, args.max_steps, explore=False, seed=args.seed + ep)
+        rows = replay_episode(candidates, env, args.max_steps, args.seed, 'test', ep - 1)
+        result = rows[0]
         all_results.append(result)
+        if args.compare_random:
+            random_results.append(rows[1])
         
         if args.verbose >= 2:
             print(f"Episode {ep:4d} | Reward: {result['reward']:+8.2f} | "
@@ -220,7 +174,8 @@ def main():
     print(f"  Min Bankroll:     ${np.min(bankrolls):.2f}")
     print(f"  Max Bankroll:     ${np.max(bankrolls):.2f}")
     print(f"  Bankruptcy Rate:  {bankrupts}/{args.episodes} ({bankrupts/args.episodes*100:.1f}%)")
-    print(f"  Win Rate:         {total_wins/(total_wins+total_losses)*100:.1f}%")
+    print(f"  Win Rate:         {format_win_rate(total_wins, total_losses)}")
+    print_coverage(all_results)
     print(f"  Profitable Eps:   {sum(1 for r in rewards if r > 0)}/{args.episodes}")
     
     print_llh_analysis(all_results)
@@ -231,11 +186,6 @@ def main():
         print("🎲 Random Agent Comparison:")
         print("-" * 70)
         
-        random_results = []
-        for ep in range(1, args.episodes + 1):
-            result = run_random_episode(env, args.max_steps, args.initial_bankroll, args.base_bet, seed=args.seed + ep)
-            random_results.append(result)
-        
         random_rewards = [r['reward'] for r in random_results]
         random_bankrolls = [r['final_bankroll'] for r in random_results]
         random_bankrupts = sum(1 for r in random_results if r['bankrupt'])
@@ -245,17 +195,18 @@ def main():
         print(f"  Avg Reward:       {np.mean(random_rewards):+.2f} (±{np.std(random_rewards):.2f})")
         print(f"  Avg Bankroll:     ${np.mean(random_bankrolls):.2f} (±{np.std(random_bankrolls):.2f})")
         print(f"  Bankruptcy Rate:  {random_bankrupts}/{args.episodes} ({random_bankrupts/args.episodes*100:.1f}%)")
-        print(f"  Win Rate:         {random_wins/(random_wins+random_losses)*100:.1f}%")
+        print(f"  Win Rate:         {format_win_rate(random_wins, random_losses)}")
+        print_coverage(random_results)
         
         print("\n📊 Comparison Summary:")
         print("-" * 70)
         reward_diff = np.mean(rewards) - np.mean(random_rewards)
         bankroll_diff = np.mean(bankrolls) - np.mean(random_bankrolls)
         
-        print(f"  Reward Advantage:    {reward_diff:+.2f} ({'✅ HH Better' if reward_diff > 0 else '❌ Random Better'})")
-        print(f"  Bankroll Advantage:  ${bankroll_diff:+.2f} ({'✅ HH Better' if bankroll_diff > 0 else '❌ Random Better'})")
-        print(f"  Bankruptcy Diff:     {random_bankrupts - bankrupts:+d} less bankruptcies for HH")
-    
+        print(f"  Mean reward difference (HH minus Random):    {reward_diff:+.2f}")
+        print(f"  Mean bankroll difference (HH minus Random):  ${bankroll_diff:+.2f}")
+        print(f"  Bankruptcies (HH minus Random):              {bankrupts - random_bankrupts:+d}")
+
     print("\n" + "=" * 70)
 
 

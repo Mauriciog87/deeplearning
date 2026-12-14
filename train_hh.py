@@ -7,18 +7,23 @@ Based on: "A review of reinforcement learning based hyper-heuristics" (Li et al.
 This script trains the HyperHeuristicAgent which uses Q-Learning at the meta-level
 to select from multiple Low-Level Heuristics (betting strategies).
 """
+from __future__ import annotations
+
 import argparse
 import os
 import time
 import copy
-from datetime import datetime
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 import numpy as np
 
-from src.environment import RouletteEnv, RouletteEnvNearMissFlat
+from compare_agents import AgentWrapper, replay_episode
 from src.agents import HyperHeuristicAgent, DQNHyperHeuristic, LLHType
-from src.utils import WheelBiasAnalyzer
+from src.agents.hyper_heuristic import observe_bias
 from src.checkpoints import seed_everything
+from src.episode_seeds import SEED_SCHEME, episode_seed
+
+if TYPE_CHECKING:
+    from src.utils import WheelBiasAnalyzer
 
 
 def parse_args():
@@ -58,13 +63,13 @@ def parse_args():
     parser.add_argument('--base-bet', type=float, default=1.0,
                         help='Base bet amount')
     parser.add_argument('--use-near-miss', action='store_true',
-                        help='Use near-miss enhanced environment')
+                        help='Enable environment near-miss diagnostics. The HH input remains five features.')
     
     # Bias detection
     parser.add_argument('--enable-bias-detection', action='store_true',
                         help='Enable wheel bias detection')
     parser.add_argument('--bias-window', type=int, default=200,
-                        help='Window size for bias detection')
+                        help='Minimum observations before checking sequential evidence every 50 spins')
     
     # Output
     parser.add_argument('--output-dir', type=str, default='models',
@@ -91,7 +96,7 @@ def create_agent(args) -> HyperHeuristicAgent:
         'epsilon_decay': args.epsilon_decay,
         'initial_bankroll': args.initial_bankroll,
         'base_bet': args.base_bet,
-        'seed': args.seed,
+        'seed': episode_seed(args.seed, 'train', 0, 'agent'),
     }
     
     if args.agent_type == 'dqn':
@@ -108,7 +113,9 @@ def train_episode(
     seed: Optional[int] = None
 ) -> dict:
     """Train for one episode."""
-    obs, info = env.reset(seed=seed)
+    if max_steps < 1:
+        raise ValueError('An episode requires at least one spin')
+    env.reset(seed=seed)
     agent.reset_episode()
     
     episode_reward = 0.0
@@ -117,8 +124,6 @@ def train_episode(
     llh_usage = {llh: 0 for llh in LLHType}
     
     for step in range(max_steps):
-        # Select LLH and action
-        agent.select_llh(explore=True)
         action, bet_amount = agent.select_action(explore=True)
         
         # Track LLH usage
@@ -132,15 +137,8 @@ def train_episode(
         outcome = info['winning_number']
         
         # Update bias detector
-        if bias_analyzer:
-            bias_analyzer.add_spin(outcome)
-            if bias_analyzer.total_spins % 50 == 0:
-                report = bias_analyzer.get_report()
-                if report is not None:
-                    agent.set_bias_detected(
-                        bias_analyzer.sequential_evidence()['rejected'],
-                        bias_analyzer.get_recommended_bets()[:3]
-                    )
+        if bias_analyzer is not None:
+            observe_bias(agent, bias_analyzer, outcome)
         
         # Update agent
         agent.update(outcome, action, reward, terminated=terminated, truncated=truncated)
@@ -173,48 +171,26 @@ def evaluate_agent(
     agent: HyperHeuristicAgent,
     env,
     num_episodes: int = 10,
-    max_steps: int = 500
+    max_steps: int = 500,
+    seed: int = 42,
 ) -> dict:
-    """Evaluate agent without exploration."""
-    total_reward = 0.0
-    total_wins = 0
-    total_losses = 0
-    final_bankrolls = []
-    
+    """Validate on a fixed panel, isolated from training and final testing."""
+    if num_episodes < 1:
+        raise ValueError('Validation requires at least one episode')
     agent = copy.deepcopy(agent)
     env = copy.deepcopy(env)
-    
-    for _ in range(num_episodes):
-        obs, info = env.reset()
-        agent.reset_episode()
-        
-        for step in range(max_steps):
-            agent.select_llh(explore=False)
-            action, bet_amount = agent.select_action(explore=False)
-            
-            obs, reward, terminated, truncated, info = env.step(action, stake=bet_amount)
-            outcome = info['winning_number']
-            
-            # Update without learning
-            agent.update(outcome, action, reward, learn=False, terminated=terminated, truncated=truncated)
-            
-            total_reward += reward
-            if reward > 0:
-                total_wins += 1
-            elif reward < 0:
-                total_losses += 1
-            
-            if terminated or truncated or agent.bankroll <= 0:
-                break
-        
-        final_bankrolls.append(agent.bankroll)
-    
-    
+    wrapper = AgentWrapper('HH', 'hh', agent, initial_bankroll=agent.initial_bankroll, base_bet=agent.base_bet)
+    rows = [replay_episode([wrapper], env, max_steps, seed, 'validation', i)[0]
+            for i in range(num_episodes)]
+    final_bankrolls = [row['final_bankroll'] for row in rows]
+    total_wins = sum(row['wins'] for row in rows)
+    bets = total_wins + sum(row['losses'] for row in rows)
     return {
-        'avg_reward': total_reward / num_episodes,
+        'avg_reward': sum(row['reward'] for row in rows) / num_episodes,
         'avg_final_bankroll': np.mean(final_bankrolls),
         'std_final_bankroll': np.std(final_bankrolls),
-        'win_rate': total_wins / max(1, total_wins + total_losses),
+        'win_rate': total_wins / bets if bets else None,
+        'sequence_sha256': [row['sequence_sha256'] for row in rows],
     }
 
 
@@ -234,53 +210,77 @@ def print_llh_statistics(agent: HyperHeuristicAgent):
               f"Win Rate: {llh_stats['win_rate']*100:5.1f}%")
 
 
-def main():
-    from src.console import configure_console
-    configure_console()
-    args = parse_args()
-    
-    # Set random seeds
-    if args.seed is not None:
-        seed_everything(args.seed, args.device)
-    
-    # Create output directory
-    os.makedirs(args.output_dir, exist_ok=True)
-    
-    # Create environment
-    if args.use_near_miss:
-        env = RouletteEnvNearMissFlat(initial_bankroll=args.initial_bankroll, bet_size=args.base_bet, max_steps=args.max_steps)
-    else:
-        env = RouletteEnv(initial_bankroll=args.initial_bankroll, bet_size=args.base_bet, max_steps=args.max_steps)
-    env.reset(seed=args.seed)
-    suffix = 'pt' if args.agent_type == 'dqn' else 'json'
-    
-    # Create agent
-    training_config = {'seed': args.seed, 'max_steps': args.max_steps,
+def prepare_training(args):
+    """Validate the learning protocol before continuing at an episode boundary."""
+    training_config = {'seed': args.seed, 'seed_scheme': SEED_SCHEME,
+                       'selection': 'once_per_spin_v1', 'agent_type': args.agent_type,
+                       'learning_rate': args.lr, 'discount_factor': args.gamma,
+                       'epsilon_start': args.epsilon_start, 'epsilon_end': args.epsilon_end,
+                       'epsilon_decay': args.epsilon_decay, 'max_steps': args.max_steps,
                        'initial_bankroll': args.initial_bankroll, 'base_bet': args.base_bet,
                        'near_miss': args.use_near_miss, 'data_source': 'simulated',
                        'bias_detection': args.enable_bias_detection, 'bias_window': args.bias_window}
     if args.enable_bias_detection:
         training_config['bias_monitor_method'] = 'dirichlet_mixture_multinomial_v1'
+    if args.agent_type == 'dqn':
+        seed_everything(episode_seed(args.seed, 'train', 0, 'agent') % (2 ** 32), args.device)
+    elif args.device == 'cuda':
+        raise ValueError('The tabular HH uses CPU only')
     agent = create_agent(args)
     if args.resume:
         agent = type(agent).load(args.resume, **({'device': args.device} if args.agent_type == 'dqn' else {}))
-        if agent.extra.get('training_config') != training_config:
-            raise ValueError('Resume training configuration must match the checkpoint')
+        if (agent.extra.get('training_config') != training_config
+                or (agent.initial_bankroll, agent.base_bet, agent.lr, agent.gamma,
+                    agent.epsilon_end, agent.epsilon_decay) != (
+                    args.initial_bankroll, args.base_bet, args.lr, args.gamma,
+                    args.epsilon_end, args.epsilon_decay)
+                or agent._decision is not None):
+            raise ValueError('Resume requires a matching training protocol and an episode boundary. '
+                             'Retrain checkpoints from the previous selection or seed scheme.')
     agent.extra = dict(getattr(agent, 'extra', {}), training_config=training_config)
     
     # Create bias analyzer if enabled
     bias_analyzer = None
     if args.enable_bias_detection:
-        bias_analyzer = WheelBiasAnalyzer(min_spins_for_analysis=args.bias_window, stream_id=f'hh-training:{args.seed}')
+        from src.utils import WheelBiasAnalyzer
+        bias_analyzer = WheelBiasAnalyzer(min_spins_for_analysis=args.bias_window,
+                                          stream_id=f'hh-training:{args.seed}', descriptive_reports=False)
         if args.resume:
             if 'bias_monitor' not in agent.extra:
                 raise ValueError('The checkpoint has no sequential bias monitor state')
-            bias_analyzer = WheelBiasAnalyzer.from_state(agent.extra['bias_monitor'])
+            bias_analyzer = WheelBiasAnalyzer.from_state(agent.extra.pop('bias_monitor'))
             if (bias_analyzer.stream_id != f'hh-training:{args.seed}' or bias_analyzer.budget.alpha != .05
                     or bias_analyzer.budget.streams != (bias_analyzer.stream_id,)
                     or bias_analyzer.min_spins != args.bias_window or bias_analyzer.analysis_window is not None
-                    or not bias_analyzer.descriptive_reports or bias_analyzer.restart_index != 0):
+                    or bias_analyzer.descriptive_reports or bias_analyzer.restart_index != 0
+                    or bias_analyzer.total_spins != agent.total_steps):
                 raise ValueError('The saved bias monitor does not match the training configuration')
+    return agent, bias_analyzer
+
+
+def save_training(agent, path, bias_analyzer):
+    """Only materialize a monitor history when actually writing a checkpoint."""
+    if bias_analyzer is not None:
+        agent.extra['bias_monitor'] = bias_analyzer.to_state()
+    try:
+        agent.save(path)
+    finally:
+        if bias_analyzer is not None:
+            agent.extra.pop('bias_monitor', None)
+
+
+def main():
+    from src.console import configure_console
+    configure_console()
+    args = parse_args()
+    if min(args.episodes, args.max_steps, args.eval_interval, args.save_interval) < 1:
+        raise ValueError('Episode, step and interval counts must be positive')
+    from src.environment import RouletteEnv, RouletteEnvNearMissFlat
+    env_class = RouletteEnvNearMissFlat if args.use_near_miss else RouletteEnv
+    env = env_class(initial_bankroll=args.initial_bankroll, bet_size=args.base_bet, max_steps=args.max_steps)
+    agent, bias_analyzer = prepare_training(args)
+    os.makedirs(args.output_dir, exist_ok=True)
+    suffix = 'pt' if args.agent_type == 'dqn' else 'json'
     
     print("=" * 70)
     print("🎰 Hyper-Heuristic Agent Training")
@@ -301,16 +301,15 @@ def main():
     # Training metrics
     all_rewards = []
     all_bankrolls = []
-    best_eval_reward = float('-inf')
+    best_eval_reward = agent.extra.get('best_eval_reward', float('-inf'))
     
     start_time = time.time()
     
     start_episode = agent.total_episodes
     for episode in range(start_episode + 1, start_episode + args.episodes + 1):
         # Train one episode
-        result = train_episode(agent, env, args.max_steps, bias_analyzer, seed=args.seed + episode)
-        if bias_analyzer is not None:
-            agent.extra['bias_monitor'] = bias_analyzer.to_state()
+        result = train_episode(agent, env, args.max_steps, bias_analyzer,
+                               seed=episode_seed(args.seed, 'train', episode - 1))
         
         all_rewards.append(result['reward'])
         all_bankrolls.append(result['final_bankroll'])
@@ -329,12 +328,13 @@ def main():
         
         # Evaluation
         if episode % args.eval_interval == 0:
-            eval_result = evaluate_agent(agent, env, num_episodes=20, max_steps=args.max_steps)
+            eval_result = evaluate_agent(agent, env, num_episodes=20, max_steps=args.max_steps, seed=args.seed)
             
             print(f"\n📈 Evaluation at Episode {episode}:")
             print(f"   Avg Reward:      {eval_result['avg_reward']:+.2f}")
             print(f"   Avg Bankroll:    ${eval_result['avg_final_bankroll']:.2f} (±{eval_result['std_final_bankroll']:.2f})")
-            print(f"   Win Rate:        {eval_result['win_rate']*100:.1f}%")
+            win_rate = eval_result['win_rate']
+            print("   Win Rate:        " + (f"{win_rate:.1%}" if win_rate is not None else "N/A"))
             print(f"   Q-Table Size:    {len(agent.q_table)} states")
             
             if args.verbose >= 2:
@@ -345,14 +345,15 @@ def main():
             # Save best model
             if eval_result['avg_reward'] > best_eval_reward:
                 best_eval_reward = eval_result['avg_reward']
+                agent.extra['best_eval_reward'] = best_eval_reward
                 best_path = os.path.join(args.output_dir, f'{args.model_name}_best.{suffix}')
-                agent.save(best_path)
+                save_training(agent, best_path, bias_analyzer)
                 print(f"   💾 New best model saved: {best_path}")
         
         # Periodic save
         if episode % args.save_interval == 0:
             checkpoint_path = os.path.join(args.output_dir, f'{args.model_name}_ep{episode}.{suffix}')
-            agent.save(checkpoint_path)
+            save_training(agent, checkpoint_path, bias_analyzer)
             if args.verbose >= 1:
                 print(f"   💾 Checkpoint saved: {checkpoint_path}")
     
@@ -378,9 +379,13 @@ def main():
     
     # Save final model
     final_path = os.path.join(args.output_dir, f'{args.model_name}_final.{suffix}')
-    agent.save(final_path)
+    save_training(agent, final_path, bias_analyzer)
     print(f"\n💾 Final model saved: {final_path}")
     
+    # The neural selector has no tabular Q values to display.
+    if args.agent_type == 'dqn':
+        return
+
     # Show best LLH for different states
     print("\n🎯 Best LLH by State:")
     print("-" * 60)

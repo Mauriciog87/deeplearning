@@ -33,7 +33,7 @@ class CaptureSession:
         if sessions:
             print("\nExisting sessions:")
             for i, s in enumerate(sessions, 3):
-                print(f"  {i}. {s['name']} ({s['spin_count']} spins) - {s['source']}")
+                print(f"  {i}. #{s['id']} {s['name']} ({s['spin_count']} spins) - {s['source']}")
         
         print("  0. Cancel")
         
@@ -59,6 +59,7 @@ class CaptureSession:
                 session = sessions[idx - 3]
                 self.session_id = session['id']
                 self.session_name = session['name']
+                self.numbers_added = 0
                 print(f"\nSelected: {self.session_name}")
                 return True
         except ValueError:
@@ -71,7 +72,7 @@ class CaptureSession:
         print("\n--- Delete Session ---")
         print("Select session to delete:")
         for i, s in enumerate(sessions, 1):
-            print(f"  {i}. {s['name']} ({s['spin_count']} spins)")
+            print(f"  {i}. #{s['id']} {s['name']} ({s['spin_count']} spins)")
         print("  0. Cancel")
         
         choice = input("\nDelete session: ").strip()
@@ -82,7 +83,7 @@ class CaptureSession:
                 return
             if 1 <= idx <= len(sessions):
                 session = sessions[idx - 1]
-                confirm = input(f"Delete '{session['name']}' with {session['spin_count']} spins? (yes/no): ").strip().lower()
+                confirm = input(f"Delete #{session['id']} '{session['name']}' with {session['spin_count']} spins? (yes/no): ").strip().lower()
                 if confirm == "yes":
                     self.repo.db.delete_session(session['id'])
                     print(f"Session '{session['name']}' deleted.")
@@ -108,17 +109,16 @@ class CaptureSession:
         )
         self.session_id = session.id
         self.session_name = name
+        self.numbers_added = 0
         print(f"\nCreated session: {name}")
         return True
     
-    def add_number(self, number: int, *, event_id=None, observed_at=None):
+    def add_batch(self, observations, *, expected_count):
         if self.session_id is None:
-            print("[ERROR] No session selected!")
-            return
-        
-        spin = self.repo.db.add_spin(self.session_id, number, event_id=event_id, timestamp=observed_at)
-        self.numbers_added += 1
-        return spin
+            raise RuntimeError('No session selected')
+        spins = self.repo.db.add_capture_batch(self.session_id, observations, expected_count=expected_count)
+        self.numbers_added += len(spins)
+        return spins
 
 
 def main():
@@ -134,18 +134,17 @@ def main():
         print("No session selected. Exiting.")
         return
     
-    def on_number(number: int, **metadata):
-        spin = capture_session.add_number(number, **metadata)
-        print(f">>> NUMBER {number} added to '{capture_session.session_name}' (total: {capture_session.numbers_added})")
-        return spin
-
     def on_observation(observation):
         capture_session.repo.db.record_capture_observation(
             capture_session.session_id, observation.numbers, observation.confidence,
             event_id=observation.event_id, observed_at=observation.observed_at,
             status=observation.status, reason=observation.reason)
+        if observation.status == 'accepted':
+            print(f">>> {observation.numbers[0]} saved to '{capture_session.session_name}'")
+        elif observation.reason:
+            print(f">>> Pending {observation.numbers} ({observation.reason})")
     
-    monitor = RouletteMonitor(on_number_detected=on_number, on_observation=on_observation)
+    monitor = RouletteMonitor(on_batch_detected=capture_session.add_batch, on_observation=on_observation)
     
     existing_numbers = capture_session.repo.get_numbers_by_session(capture_session.session_id)
     monitor.set_session_numbers(existing_numbers)
@@ -162,7 +161,7 @@ def main():
         print("  4. Show current config")
         print("  5. Save capture preview")
         print("  6. Change session")
-        print("  7. Setup auto-reconnect (select button region)")
+        print("  7. Approve the visible reconnect button for this run only")
         print("  8. Setup history region (for reconciliation)")
         print("  9. Set inactivity timeout")
         print("  0. Exit")
@@ -200,6 +199,9 @@ def main():
                 monitor.stop()
                 print(f"\nMonitoring stopped. Total numbers added this session: {capture_session.numbers_added}")
                 print(f"Reconnects: {monitor.reconnect_count}")
+            except (ImportError, ValueError, RuntimeError) as error:
+                monitor.stop()
+                print(f"Could not monitor this session ({error})")
         
         elif choice == "4":
             stats = monitor.get_stats()
@@ -236,23 +238,25 @@ def main():
         elif choice == "6":
             monitor.stop()
             if capture_session.select_or_create_session():
-                monitor = RouletteMonitor(on_number_detected=on_number, on_observation=on_observation)
+                monitor = RouletteMonitor(on_batch_detected=capture_session.add_batch, on_observation=on_observation)
                 existing_numbers = capture_session.repo.get_numbers_by_session(capture_session.session_id)
                 monitor.set_session_numbers(existing_numbers)
                 print(f"Loaded {len(existing_numbers)} existing numbers for reconciliation")
         
         elif choice == "7":
-            print("\nSetup auto-reconnect region.")
-            print("Select the area where the 'Reconectar' button appears.")
-            print("When no new numbers are detected for the timeout period,")
-            print("the system will click the center of this region.")
+            print("\nSelect the reconnect button while it is visible.")
+            print("Automatic clicks require the approved foreground window and an exact image match.")
             input("Press Enter to continue...")
-            
-            success = monitor.select_reconnect_region()
-            if success:
-                print("Auto-reconnect configured!")
-            else:
-                print("Selection cancelled.")
+            if not monitor.select_reconnect_region():
+                continue
+            consent = input("Type ENABLE to allow automatic clicks until monitoring stops: ")
+            if consent.strip() == 'ENABLE':
+                print("Focus the window with the visible reconnect button within five seconds.")
+                time.sleep(5)
+                if monitor.enable_auto_reconnect():
+                    print("Auto-reconnect enabled for this run.")
+                    continue
+            print("Automatic clicks disabled. Reconnect manually.")
         
         elif choice == "8":
             print("\nSetup history region for reconciliation.")

@@ -57,20 +57,41 @@ def training_partition(data, history_size=20):
     return segments, {'dataset': dataset_manifest(sessions), 'partitions': partitions}
 
 
+def _validated_partition(partition, history_size):
+    """Recreate the canonical split, including all ordered session and spin IDs."""
+    try:
+        records = partition['dataset']['sessions']
+        original = [EvaluationSession(item['session_id'], item['numbers'], item['spin_ids'], item['source'])
+                    for item in records]
+        _, expected = training_partition(original, history_size)
+        if (partition['dataset'] != expected['dataset'] or partition['partitions'] != expected['partitions']
+                or any(type(split['boundary']) is not int for split in partition['partitions'])):
+            raise ValueError('Checkpoint dataset or chronological split is inconsistent')
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError('Checkpoint has no valid real-data partition') from error
+    return original, expected['partitions']
+
+
+def validate_policy_partition(session, partition, test_start, test_end, history_size=20):
+    """Check one evaluation fold against its original training session and holdout."""
+    original, splits = _validated_partition(partition, history_size)
+    for recorded, split in zip(original, splits):
+        if recorded.session_id != session.session_id:
+            continue
+        if recorded != session:
+            raise ValueError('Checkpoint and evaluation observations or their order do not match')
+        if not 0 <= test_start < test_end <= len(session.numbers):
+            raise ValueError('Invalid policy evaluation interval')
+        if test_start < split['boundary']:
+            raise ValueError('Checkpoint training observations overlap this test fold')
+        return
+    raise ValueError('Checkpoint dataset provenance does not cover this session')
+
+
 def held_out_segments(data, partition, history_size=20):
     sessions = as_sessions(data)
-    if dataset_manifest(sessions)['sha256'] != partition['dataset']['sha256']:
+    original, splits = _validated_partition(partition, history_size)
+    if sessions != original:
         raise ValueError('Dataset does not match the checkpoint partition')
-    by_id = {session.session_id: session for session in sessions}
-    result = []
-    for record in partition['partitions']:
-        if set(record['train_spin_ids']) & set(record['test_spin_ids']):
-            raise ValueError('Training and test observations overlap')
-        session = by_id[record['session_id']]
-        boundary = record['boundary']
-        if (not history_size <= boundary < len(session.numbers)
-                or list(session.spin_ids[:boundary]) != record['train_spin_ids']
-                or list(session.spin_ids[boundary:]) != record['test_spin_ids']):
-            raise ValueError('Test partition does not match the checkpoint')
-        result.append(list(session.numbers[boundary - history_size:]))
-    return result
+    return [list(session.numbers[split['boundary'] - history_size:])
+            for session, split in zip(sessions, splits)]

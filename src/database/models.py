@@ -27,6 +27,7 @@ class Spin:
     session_id: int = 0
     number: int = 0
     timestamp: datetime = field(default_factory=datetime.now)
+    settled_prediction_ids: tuple[int, ...] = field(default=(), compare=False)
     
     RED_NUMBERS = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
     
@@ -216,6 +217,10 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_spins_timestamp 
             ON spins(timestamp)
         ''')
+        cursor.execute('''
+            CREATE INDEX IF NOT EXISTS idx_spins_chronology
+            ON spins(session_id, timestamp, id)
+        ''')
         
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS statistics_cache (
@@ -264,6 +269,10 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_predictions_session 
             ON predictions(session_id)
         ''')
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_pending_predictions
+            ON predictions(session_id, context_count, predictor_type) WHERE status='pending'
+        """)
         
         cursor.execute("""
             CREATE VIEW IF NOT EXISTS predictor_stats AS
@@ -443,21 +452,59 @@ class Database:
         finally:
             connection.close()
 
-    def _insert_spin(self, connection, session_id, number, event_id=None, timestamp=None):
-        number = validate_number(number)
-        if event_id:
-            prior = connection.execute('SELECT * FROM spins WHERE session_id=? AND event_id=?',
-                                       (session_id, event_id)).fetchone()
-            if prior:
-                if prior['number'] != number:
-                    raise ValueError('Event ID was already used for a different outcome')
-                return Spin(id=prior['id'], session_id=session_id, number=number,
-                            timestamp=datetime.fromisoformat(prior['timestamp']))
-        context = connection.execute('SELECT COUNT(*) FROM spins WHERE session_id=?', (session_id,)).fetchone()[0]
-        timestamp = timestamp or datetime.now()
+    @staticmethod
+    def _append_context(connection, session_id, expected_count):
+        count = connection.execute('SELECT COUNT(*) FROM spins WHERE session_id=?', (session_id,)).fetchone()[0]
+        if expected_count is not None and count != expected_count:
+            raise ValueError('Session history changed before the outcome was saved')
+        last = connection.execute('''SELECT timestamp FROM spins WHERE session_id=?
+                                     ORDER BY timestamp DESC, id DESC LIMIT 1''', (session_id,)).fetchone()
+        return count, datetime.fromisoformat(last[0]) if last else None
+
+    @staticmethod
+    def _prior_spin(connection, session_id, number, event_id):
+        if not isinstance(event_id, str) or not event_id.strip():
+            raise ValueError('A nonempty event ID is required')
+        prior = connection.execute('SELECT * FROM spins WHERE session_id=? AND event_id=?',
+                                   (session_id, event_id)).fetchone()
+        if prior is None:
+            return None
+        if prior['number'] != number:
+            raise ValueError('Event ID was already used for a different outcome')
+        settled = connection.execute('SELECT id FROM predictions WHERE session_id=? AND spin_id=? ORDER BY id',
+                                     (session_id, prior['id']))
+        return Spin(id=prior['id'], session_id=session_id, number=number,
+                    timestamp=datetime.fromisoformat(prior['timestamp']),
+                    settled_prediction_ids=tuple(row[0] for row in settled))
+
+    @staticmethod
+    def _insert_spin(connection, session_id, number, context, last, *, event_id=None, timestamp=None,
+                     expected_prediction_ids=None):
+        if timestamp is None:
+            timestamp = datetime.now(last.tzinfo if last else None)
+        if not isinstance(timestamp, datetime):
+            raise ValueError('Expected a datetime for the spin')
+        if last is not None:
+            # Every session uses a single offset so the SQLite ISO string ordering is chronological.
+            if timestamp.utcoffset() != last.utcoffset() or timestamp < last:
+                raise ValueError('Spin timestamp is out of order or uses a different UTC offset')
+        pending = connection.execute("""
+            SELECT id, timestamp FROM predictions WHERE session_id=? AND context_count=?
+                AND status='pending'
+        """, (session_id, context)).fetchall()
+        # Sorting just the pending IDs avoids an ordered scan over the session's closed forecasts.
+        settled = tuple(sorted(row['id'] for row in pending))
+        if expected_prediction_ids is not None and not set(expected_prediction_ids).issubset(settled):
+            raise ValueError('Pending predictions changed before the outcome was saved')
+        if any(timestamp.timestamp() < datetime.fromisoformat(row['timestamp']).timestamp() for row in pending):
+            raise ValueError('Spin predates a pending prediction')
         cursor = connection.execute('INSERT INTO spins(session_id, number, timestamp, event_id) VALUES (?, ?, ?, ?)',
                                     (session_id, number, timestamp.isoformat(), event_id))
         spin_id = cursor.lastrowid
+        spin = Spin(id=spin_id, session_id=session_id, number=number, timestamp=timestamp,
+                    settled_prediction_ids=settled)
+        if not settled:
+            return spin
         actual = Spin.get_components_from_number(number)
         connection.execute("""
             UPDATE predictions SET spin_id=?, actual_number=?, actual_color=?, actual_parity=?,
@@ -469,18 +516,58 @@ class Database:
         """, (spin_id, number, actual['color'], actual['parity'], actual['high_low'], actual['dozen'],
               actual['column'], actual['color'], actual['parity'], actual['high_low'], actual['dozen'],
               actual['column'], session_id, context))
-        return Spin(id=spin_id, session_id=session_id, number=number, timestamp=timestamp)
+        return spin
 
-    def add_spin(self, session_id: int, number: int, *, event_id=None, timestamp=None) -> Spin:
+    def add_spin(self, session_id: int, number: int, *, event_id=None, timestamp=None,
+                 expected_count=None, expected_prediction_ids=None) -> Spin:
+        number = validate_number(number)
         with self.transaction() as connection:
-            return self._insert_spin(connection, session_id, number, event_id, timestamp)
+            if event_id is not None:
+                prior = self._prior_spin(connection, session_id, number, event_id)
+                if prior is not None:
+                    return prior
+            context, last = self._append_context(connection, session_id, expected_count)
+            return self._insert_spin(connection, session_id, number, context, last, event_id=event_id,
+                                     timestamp=timestamp, expected_prediction_ids=expected_prediction_ids)
 
-    def add_spins_bulk(self, session_id: int, numbers: List[int]) -> int:
+    def add_spins_bulk(self, session_id: int, numbers: List[int], *, expected_count=None) -> int:
         numbers = [validate_number(number) for number in numbers]
         with self.transaction() as connection:
-            for number in numbers:
-                self._insert_spin(connection, session_id, number)
+            context, last = self._append_context(connection, session_id, expected_count)
+            for i, number in enumerate(numbers):
+                last = self._insert_spin(connection, session_id, number, context + i, last).timestamp
         return len(numbers)
+
+    def add_capture_batch(self, session_id, observations, *, expected_count) -> List[Spin]:
+        """Commit one reconciled OCR delta or acknowledge a replay at its original positions."""
+        batch = [(validate_number(n), event_id, stamp) for n, event_id, stamp in observations]
+        if not batch:
+            return []
+        if not isinstance(expected_count, int) or expected_count < 0:
+            raise ValueError('A nonnegative session count is required')
+        if len({event_id for _, event_id, _ in batch}) != len(batch):
+            raise ValueError('Each captured spin needs its own event ID')
+        with self.transaction() as connection:
+            prior = [self._prior_spin(connection, session_id, n, event_id) for n, event_id, _ in batch]
+            if any(prior):
+                ids = connection.execute('''SELECT id FROM spins WHERE session_id=?
+                    ORDER BY timestamp, id LIMIT ? OFFSET ?''', (session_id, len(batch), expected_count))
+                if not all(prior) or [s.id for s in prior] != [row[0] for row in ids]:
+                    raise ValueError('Capture replay does not match the original session positions')
+                spins = prior
+            else:
+                context, last = self._append_context(connection, session_id, expected_count)
+                spins = []
+                for i, (number, event_id, stamp) in enumerate(batch):
+                    spin = self._insert_spin(connection, session_id, number, context + i, last,
+                                             event_id=event_id, timestamp=stamp)
+                    spins.append(spin)
+                    last = spin.timestamp
+            connection.executemany("""
+                UPDATE capture_observations SET status='accepted', reason=''
+                WHERE session_id=? AND event_id=?
+            """, ((session_id, event_id) for _, event_id, _ in batch))
+            return spins
 
     def emit_predictions(self, session_id, predictions, *, expected_count):
         prepared = []
@@ -520,12 +607,17 @@ class Database:
         event_id = event_id or str(uuid4())
         numbers = [validate_number(number) for number in numbers]
         with self.transaction() as connection:
-            connection.execute("""
+            saved = connection.execute("""
                 INSERT INTO capture_observations(event_id, session_id, observed_at, numbers, confidence, status, reason)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(event_id) DO UPDATE SET status=excluded.status, reason=excluded.reason
+                ON CONFLICT(event_id) DO UPDATE SET
+                    status=CASE WHEN status='accepted' THEN status ELSE excluded.status END,
+                    reason=CASE WHEN status='accepted' THEN reason ELSE excluded.reason END
+                WHERE session_id=excluded.session_id AND numbers=excluded.numbers
             """, (event_id, session_id, (observed_at or datetime.now()).isoformat(),
                   json.dumps(numbers), float(confidence), status, reason))
+            if saved.rowcount != 1:
+                raise ValueError('Capture event ID was reused for another session or outcome')
         return event_id
 
     def get_spins(self, session_id: int = None, limit: int = None) -> List[Spin]:
@@ -571,7 +663,7 @@ class Database:
         conn = self._get_connection()
         cursor = conn.cursor()
         
-        if session_id:
+        if session_id is not None:
             cursor.execute('''
                 SELECT number FROM spins 
                 WHERE session_id = ? 
@@ -589,7 +681,7 @@ class Database:
         conn = self._get_connection()
         cursor = conn.cursor()
         
-        if session_id:
+        if session_id is not None:
             cursor.execute('SELECT COUNT(*) FROM spins WHERE session_id = ?', (session_id,))
         else:
             cursor.execute('SELECT COUNT(*) FROM spins')
@@ -673,8 +765,9 @@ class Database:
         ))
         
         prediction.id = cursor.lastrowid
-        cursor.execute('UPDATE predictions SET context_count=(SELECT COUNT(*) FROM spins WHERE session_id=?) WHERE id=?',
-                       (prediction.session_id, prediction.id))
+        prediction.timestamp = datetime.now()
+        cursor.execute('UPDATE predictions SET context_count=(SELECT COUNT(*) FROM spins WHERE session_id=?), timestamp=? WHERE id=?',
+                       (prediction.session_id, prediction.timestamp.isoformat(), prediction.id))
         conn.commit()
         conn.close()
         return prediction
@@ -686,6 +779,7 @@ class Database:
         base_query = '''
             SELECT 
                 COUNT(*) as total,
+                COUNT(DISTINCT spin_id) as unique_spins,
                 SUM(CASE WHEN predicted_number = actual_number THEN 1 ELSE 0 END) as number_correct,
                 SUM(color_correct) as color_correct,
                 SUM(parity_correct) as parity_correct,
@@ -693,10 +787,10 @@ class Database:
                 SUM(dozen_correct) as dozen_correct,
                 SUM(column_correct) as column_correct
             FROM predictions
-            WHERE actual_number IS NOT NULL
+            WHERE status = 'settled' AND actual_number IS NOT NULL
         '''
         
-        if session_id:
+        if session_id is not None:
             cursor.execute(base_query + ' AND session_id = ?', (session_id,))
         else:
             cursor.execute(base_query)
@@ -706,10 +800,11 @@ class Database:
         
         total = row['total'] or 0
         if total == 0:
-            return {"total": 0, "message": "No predictions with results yet"}
+            return {"total": 0, "unique_spins": 0, "message": "No predictions with results yet"}
         
         return {
             "total": total,
+            "unique_spins": row['unique_spins'],
             "number": {"correct": row['number_correct'] or 0, "pct": (row['number_correct'] or 0) / total * 100},
             "color": {"correct": row['color_correct'] or 0, "pct": (row['color_correct'] or 0) / total * 100},
             "parity": {"correct": row['parity_correct'] or 0, "pct": (row['parity_correct'] or 0) / total * 100},

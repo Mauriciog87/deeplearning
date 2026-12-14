@@ -21,6 +21,7 @@ from src.utils.change_detection import CategoricalEDetector, PITMonitor, Referen
 from src.utils.joint_calibration import JointCalibrationMonitor
 from src.utils.recalibration import CALIBRATORS, ProbabilityCalibrator
 from src.utils.sequential_inference import MultinomialMonitor
+from src.utils.temporal_controls import control_forecasts, score_forecast
 from src.utils.temporal_statistics import calibration_error
 
 
@@ -123,11 +124,10 @@ def _forecast_metrics(probabilities, outcomes):
     rows = np.arange(len(outcomes))
     hits = ranking[:, 0] == outcomes
     confidence = probabilities[rows, ranking[:, 0]]
-    return {'log_loss': float(-np.log(np.maximum(probabilities[rows, outcomes], 1e-12)).mean()),
-            'brier': float(np.sum((probabilities - np.eye(37)[outcomes]) ** 2, axis=1).mean()),
+    return {**score_forecast(probabilities, outcomes),
             'confidence_ece': calibration_error(confidence, hits, max_bins=10),
             'classwise_ece': float(np.mean([calibration_error(probabilities[:, number], outcomes == number, max_bins=10) for number in range(37)])),
-            'top_1': float(hits.mean()), 'top_5': float(np.any(ranking[:, :5] == outcomes[:, None], axis=1).mean())}
+            'top_5': float(np.any(ranking[:, :5] == outcomes[:, None], axis=1).mean())}
 
 
 def _calibration_coverage(probabilities, outcomes, truth, alpha):
@@ -197,7 +197,7 @@ def run_research_trial(config, scenario, trial):
     prefix = config.reference_size + config.calibration_size
     outcomes = data['outcomes'][prefix:]
     truth, base = data['truth'][prefix:], data['forecasts'][prefix:]
-    forecasts = {'base': base, 'fair': np.full_like(base, 1 / 37)}
+    forecasts = {'base': base, **control_forecasts(data['outcomes'][:prefix], outcomes)}
     fitted = {}
     for method in config.recalibrators:
         try:
@@ -214,7 +214,6 @@ def run_research_trial(config, scenario, trial):
         from src.utils.online_recalibration import OnlineRecalibrator
         online = OnlineRecalibrator(max_iterations=config.online_iterations)
         forecasts['online'] = np.zeros_like(base)
-    forecasts['frequency'] = np.zeros_like(base)
     pit_rng = np.random.default_rng(data['seed_words'][3])
     pit_values = np.asarray([categorical_pit(probabilities, int(actual), float(pit_rng.random()))
                              for probabilities, actual in zip(data['forecasts'], data['outcomes'])])
@@ -226,7 +225,6 @@ def run_research_trial(config, scenario, trial):
                 'reference': ReferenceConditionalMonitor(reference_scores, alpha=config.alpha, seed=data['seed_words'][1], score_id='randomized_base_pit_order_0_36'),
                 'pit': PITMonitor(alpha=config.alpha, seed=data['seed_words'][2]),
                 'joint': JointCalibrationMonitor(alpha=config.alpha)}
-    frequencies = np.bincount(data['outcomes'][:prefix], minlength=37)
     policies = {name: {'balance': config.bankroll, 'profit': 0.0, 'stake': 0.0, 'expected_profit': 0.0,
                        'peak': config.bankroll, 'drawdown': 0.0, 'action_counts': np.zeros(47, dtype=int)}
                 for name in (*forecasts, 'confidence', 'oracle', 'pass')}
@@ -237,7 +235,6 @@ def run_research_trial(config, scenario, trial):
     for index, actual in enumerate(outcomes):
         actual = int(actual)
         event_id = str(index)
-        forecasts['frequency'][index] = (frequencies + 1) / (frequencies.sum() + 37)
         if online is not None:
             forecasts['online'][index] = online.forecast(base[index], event_id=event_id)['probabilities']
         true_values = expected_action_values(truth[index])
@@ -264,7 +261,6 @@ def run_research_trial(config, scenario, trial):
         monitors['joint'].update([base[index]], actual, event_id=event_id)
         if online is not None:
             online.update(actual, event_id=event_id)
-        frequencies[actual] += 1
         if data['fixed_probability']:
             for name in confidence_checks:
                 monitor = monitors[name]
@@ -291,6 +287,8 @@ def run_research_trial(config, scenario, trial):
             'confidence_sequences': {'status': 'applicable' if data['fixed_probability'] else 'not_applicable_fixed_probability_assumption', 'methods': confidence_checks,
                                      'joint_region_covered_at_all_times': region_covered if data['fixed_probability'] else None},
             'forecasts': {name: _forecast_metrics(values, outcomes) for name, values in forecasts.items()},
+            'forecast_observations': {name: len(forecasts[name]) if name in forecasts else 0
+                                      for name in sorted(set(forecasts) | set(fitted) | set(learned_reports))},
             'calibration_coverage': _calibration_coverage(base, outcomes, truth, config.alpha),
             'policies': policies, 'counterfactual_unit_profit_totals': counterfactual.tolist(),
             'recalibrator_fits': fitted, 'learned_model_fits': learned_reports,
@@ -340,10 +338,25 @@ def summarize_research_trials(records, config):
                 'post_change_detection_rate': _binomial_interval(len(delays), len(alarms)) if status == 'alternative' else None,
                 'detection_rate_given_no_early_alarm': _binomial_interval(len(delays), len(alarms) - early) if status == 'alternative' else None,
                 'delay_interpretation': 'Detected delay excludes nondetections; restricted delay censors at the fixed horizon. Both exclude pre-change alarms.'}
-        for name in sorted({name for record in selected for name in record['forecasts']}):
+        summary['forecast_coverage'] = {}
+        requested = set(config.recalibrators) | set(config.learned_models)
+        for name in sorted(requested | {name for record in selected for name in record['forecasts']}):
             matched = [record for record in selected if name in record['forecasts']]
+            reports = [record['recalibrator_fits'].get(name, {}).get('fit', {}) for record in matched]
+            summary['forecast_coverage'][name] = {
+                'observations': len(matched) * config.observations,
+                'planned_observations': len(selected) * config.observations,
+                'missing_trials': [r['trial'] for r in selected if name not in r['forecasts']],
+                'optimization_failures': sum(r.get('optimization_success') is False for r in reports),
+                'uncertified_fits': sum(r.get('optimization_certified') is False for r in reports),
+            }
+            if not matched:
+                continue
             summary['forecasts'][name] = {metric: _mean_interval([record['forecasts'][name][metric] for record in matched]) for metric in matched[0]['forecasts'][name]}
             summary['forecasts'][name]['paired_log_loss_delta_vs_base'] = _mean_interval([record['forecasts'][name]['log_loss'] - record['forecasts']['base']['log_loss'] for record in matched])
+            for metric in ('log_loss', 'brier', 'top_1'):
+                summary['forecasts'][name][f'paired_{metric}_delta_vs_fair'] = _mean_interval(
+                    [record['forecasts'][name][metric] - record['forecasts']['fair'][metric] for record in matched])
         for name in sorted({name for record in selected for name in record['policies']}):
             summary['policies'][name] = {metric: _mean_interval([record['policies'][name][metric] for record in selected if name in record['policies']])
                                          for metric in ('profit', 'expected_profit', 'stake', 'roi', 'drawdown', 'pass_rate')}
@@ -369,7 +382,7 @@ def run_research_benchmark(config=None, *, progress=None):
             if progress is not None:
                 progress(scenario, trial + 1, config.trials)
     root = Path(__file__).resolve().parents[2]
-    files = [Path(__file__), *(root / 'src' / 'utils' / name for name in ('calibration.py', 'change_detection.py', 'joint_calibration.py', 'sequential_inference.py', 'recalibration.py', 'online_recalibration.py', 'lstm_predictor.py', 'predictor.py', 'temporal_statistics.py')),
+    files = [Path(__file__), *(root / 'src' / 'utils' / name for name in ('calibration.py', 'change_detection.py', 'joint_calibration.py', 'sequential_inference.py', 'recalibration.py', 'online_recalibration.py', 'lstm_predictor.py', 'predictor.py', 'temporal_statistics.py', 'temporal_controls.py')),
              *(root / 'src' / name for name in ('expected_value.py', 'settlement.py', 'probabilities.py', 'checkpoints.py'))]
     packages = {}
     for package in ('numpy', 'scipy', 'scikit-learn', 'torch', 'gymnasium'):
@@ -386,6 +399,8 @@ def run_research_benchmark(config=None, *, progress=None):
                 'uncertainty': 'Exact 95% binomial Monte Carlo intervals for rates; approximate Student-t intervals across independent trials for means and paired differences. Not simultaneous across comparisons.',
                 'inference': 'IID-null false alarms are distinguished from alternatives and violated assumptions. CS coverage is measured only under fixed conditional probabilities. Calibration bounds target known conditional residuals.',
                 'score_floor': 1e-12, 'pit_order': list(range(37)),
+                'controls': 'Repetition (+1 per binary outcome) and Markov (+1 per cell) fit only the reference and calibration prefix. The previous number advances after each label. Frequency counts update after scoring.',
+                'score_comparison': 'Paired deltas are method minus baseline on available trials. Review missing trials before ranking models. Floor hits count observed labels with probability at or below the score floor.',
                 'data_access': 'Synthetic generation only; no database is read or modified. Oracle policy uses known generator probabilities and is not a deployable predictor.',
                 'limitations': 'Synthetic evidence does not establish real-wheel predictive superiority. No automatic selection or promotion of methods.'}
     return {'config': asdict(config), 'manifest': manifest, 'summary': summarize_research_trials(records, config), 'trials': records}
@@ -398,6 +413,20 @@ def format_research_report(result):
         lines.append(scenario)
         for name, detector in summary['detectors'].items():
             rate = detector['alarm_rate']
-            lines.append(f"  {name}: {detector['null_status']}; alarms {rate['successes']}/{rate['trials']} [{rate['lower']:.3f}, {rate['upper']:.3f}]")
+            line = f"  {name} ({detector['null_status']}) alarms {rate['successes']}/{rate['trials']} [{rate['lower']:.3f}, {rate['upper']:.3f}]"
+            post = detector['post_change_detection_rate']
+            if post is not None:
+                line += f" | early {detector['pre_change_alarms']} | post-change {post['successes']}/{post['trials']}"
+            lines.append(line)
+        for name, counts in summary.get('forecast_coverage', {}).items():
+            scores = summary['forecasts'].get(name)
+            line = f"  {name} coverage {counts['observations']}/{counts['planned_observations']}"
+            if scores:
+                line += f" | log loss {scores['log_loss']['mean']:.5f} | Brier {scores['brier']['mean']:.5f}"
+            if counts['missing_trials']:
+                line += f" | WARNING missing trials {counts['missing_trials']}"
+            if counts['optimization_failures'] or counts['uncertified_fits']:
+                line += f" | WARNING optimization failures {counts['optimization_failures']}, uncertified {counts['uncertified_fits']}"
+            lines.append(line)
     lines.append('Full results include paired scores, exposure, delay/censoring, coverage, fitted parameters and source hashes. Synthetic results do not establish a real-world edge.')
     return '\n'.join(lines)

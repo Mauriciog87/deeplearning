@@ -19,23 +19,14 @@ Usage:
 
 import argparse
 import os
-import sys
+import random
 from datetime import datetime
-from pathlib import Path
-
-# Add src to path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import numpy as np
-import torch
-from tqdm import tqdm
 
-from src.environment.roulette_env import RouletteEnv, RouletteEnvFlat
-from src.agents.dqn_agent import DQNAgent
-from src.agents.fuzzy_adaptive import FuzzyAdaptiveDQN, FuzzyEpsilonController
-from src.utils.visualization import plot_training_results
 from src.checkpoints import seed_everything
 from src.datasets import training_partition
+from src.episode_seeds import SEED_SCHEME, episode_seed, sequence_sha256
 
 
 def get_real_data(session_id: int = None, min_spins: int = 100) -> list:
@@ -44,6 +35,40 @@ def get_real_data(session_id: int = None, min_spins: int = 100) -> list:
     if not sessions or not any(session.numbers for session in sessions):
         raise ValueError('No real observations are available')
     return sessions
+
+
+def _validate_resume(checkpoint, training_config, loaded_config):
+    """Check requested and effective settings before advancing the training stream."""
+    parameters = training_config['hyperparameters']
+    fuzzy = parameters['use_fuzzy_adaptive']
+    if ('fuzzy_state' in checkpoint) != fuzzy:
+        raise ValueError('Resume requires the same fuzzy controller as the checkpoint')
+    if checkpoint.get('training_config', {}).get('seed_scheme') != SEED_SCHEME:
+        raise ValueError('Checkpoint predates phase-separated seeds and must be retrained to resume')
+    if (checkpoint.get('training_config') != training_config
+            or any(parameters.get(k) != v for k, v in loaded_config.items())):
+        raise ValueError('Resume configuration or dataset differs from the checkpoint')
+    if fuzzy:
+        control = checkpoint['fuzzy_state']['controller']
+        if (control['adjustment_rate'] != parameters['fuzzy_adjustment_rate']
+                or control['epsilon_min'] != parameters['epsilon_min']
+                or control['epsilon_max'] != parameters['epsilon_start']
+                or checkpoint['fuzzy_state']['update_frequency'] != parameters['fuzzy_update_frequency']):
+            raise ValueError('Fuzzy controller differs from the configured parameters')
+    count = checkpoint.get('episode')
+    seed = training_config['seed']
+    series = ['episode_traces', 'rewards', 'epsilons']
+    if fuzzy:
+        series.append('fuzzy_metrics_history')
+    if (type(count) is not int or count < 1
+            or any(len(checkpoint.get(key, [])) != count for key in series)):
+        raise ValueError('Checkpoint has inconsistent episode history')
+    for index, trace in enumerate(checkpoint['episode_traces']):
+        if (trace.get('episode') != index
+                or trace.get('environment_seed') != episode_seed(seed, 'train', index)
+                or trace.get('policy_seed') != episode_seed(seed, 'train', index, 'policy')):
+            raise ValueError('Checkpoint has inconsistent episode seeds')
+    return count
 
 
 def train_agent(
@@ -100,7 +125,15 @@ def train_agent(
     Returns:
         Dictionary with training results
     """
-    device = seed_everything(seed, device)
+    from tqdm import tqdm
+    from src.environment.roulette_env import RouletteEnv, RouletteEnvFlat
+    from src.agents.dqn_agent import DQNAgent
+    from src.agents.fuzzy_adaptive import FuzzyAdaptiveDQN
+
+    if episodes < 1:
+        raise ValueError('Training requires at least one episode')
+    agent_seed = episode_seed(seed, 'train', 0, 'agent') % 2**32
+    device = seed_everything(agent_seed, device)
     if use_real_data and not real_numbers:
         raise ValueError('Real data was requested but no observations were supplied')
     os.makedirs(save_dir, exist_ok=True)
@@ -127,7 +160,8 @@ def train_agent(
     if use_real_data:
         segments, partition = training_partition(real_numbers, env.history_size)
         env.set_real_data(segments[0])
-    training_config = {'seed': seed, 'unit_stake': unit_stake, 'max_spins': max_spins,
+    training_config = {'seed': seed, 'seed_scheme': SEED_SCHEME, 'phase': 'train', 'agent_seed': agent_seed,
+                       'unit_stake': unit_stake, 'max_spins': max_spins, 'flat_env': use_flat_env,
                        'initial_bankroll': initial_bankroll, 'observation': 'history-gain-ratio-v2',
                        'data_source': 'real' if use_real_data else 'simulated', 'partition': partition}
     
@@ -145,7 +179,7 @@ def train_agent(
         print(f"Episodes: {episodes}")
         print(f"Data source: {'Real data' if use_real_data else 'Simulated'}")
         if use_real_data and real_numbers:
-            print(f"Real data spins: {len(real_numbers)}")
+            print(f"Real data spins: {sum(len(s['numbers']) for s in partition['dataset']['sessions'])}")
         print(f"Fuzzy adaptive: {'Yes' if use_fuzzy_adaptive else 'No'}")
         print(f"{'='*60}\n")
     
@@ -179,31 +213,49 @@ def train_agent(
     else:
         agent = base_agent
     
-    # Resume from checkpoint if specified
+    # Fuzzy control disables the DQN's built-in decay. Record the operational settings
+    # in every checkpoint and require the same settings on continuation.
+    training_config['hyperparameters'] = {
+        **base_agent.config,
+        'epsilon_start': epsilon_start,
+        'use_fuzzy_adaptive': use_fuzzy_adaptive,
+        'fuzzy_adjustment_rate': fuzzy_adjustment_rate if use_fuzzy_adaptive else None,
+        'fuzzy_update_frequency': agent.update_frequency if use_fuzzy_adaptive else None,
+    }
     start_episode = 0
     all_rewards = []
     all_losses = []
     all_epsilons = []
-    all_fuzzy_metrics = []  # For fuzzy adaptive tracking
-    
+    all_fuzzy_metrics = []
+    episode_traces = []
+
     if resume_path:
         checkpoint = agent.load(resume_path)
-        if checkpoint.get('training_config') != training_config:
-            raise ValueError('Resume configuration or dataset differs from the checkpoint')
-        if checkpoint and 'episode' in checkpoint:
-            start_episode = checkpoint['episode']
-            all_rewards = checkpoint.get('rewards', [])
-            all_losses = checkpoint.get('losses', [])
-            all_epsilons = checkpoint.get('epsilons', [])
-            print(f"📂 Resumed from episode {start_episode}")
-    
+        start_episode = _validate_resume(checkpoint, training_config, base_agent.config)
+        episode_traces = checkpoint['episode_traces']
+        all_rewards = checkpoint['rewards']
+        all_losses = checkpoint.get('losses', [])
+        all_epsilons = checkpoint['epsilons']
+        all_fuzzy_metrics = checkpoint.get('fuzzy_metrics_history', [])
+        if verbose:
+            print(f"Resumed from episode {start_episode}")
+
+    def training_state():
+        return {'training_config': training_config, 'hyperparameters': training_config['hyperparameters'],
+                'episode': len(all_rewards), 'episode_traces': episode_traces,
+                'rewards': all_rewards, 'losses': all_losses, 'epsilons': all_epsilons,
+                'fuzzy_metrics_history': all_fuzzy_metrics}
+
     # Training loop
     pbar = tqdm(range(start_episode, start_episode + episodes), desc="Training", disable=not verbose)
     
     for episode in pbar:
         if use_real_data:
             env.set_real_data(segments[episode % len(segments)])
-        obs, info = env.reset(seed=seed + episode, options={'random_start': use_real_data})
+        env_seed = episode_seed(seed, 'train', episode)
+        policy_seed = episode_seed(seed, 'train', episode, 'policy')
+        random.seed(policy_seed)
+        obs, info = env.reset(seed=env_seed, options={'random_start': use_real_data})
         
         # Extract history and gain from observation
         if use_flat_env:
@@ -258,6 +310,15 @@ def train_agent(
             episode_reward += reward
             steps += 1
         
+        trace = {'episode': episode, 'environment_seed': env_seed, 'policy_seed': policy_seed,
+                 'steps': steps, 'sequence_sha256': sequence_sha256(env.history)}
+        if use_real_data:
+            record = partition['partitions'][episode % len(segments)]
+            trace.update(session_id=record['session_id'],
+                         first_spin_id=record['train_spin_ids'][env.real_data_index - steps],
+                         last_spin_id=record['train_spin_ids'][env.real_data_index - 1])
+        episode_traces.append(trace)
+
         # Record metrics
         all_rewards.append(episode_reward)
         all_epsilons.append(agent.epsilon)
@@ -289,43 +350,15 @@ def train_agent(
         # Periodic checkpoint save
         if (episode + 1) % 100 == 0:
             checkpoint_path = os.path.join(save_dir, f"{model_name}_checkpoint.pt")
-            agent.save(checkpoint_path, extra_data={
-                'training_config': training_config,
-                'episode': episode + 1,
-                'rewards': all_rewards,
-                'losses': all_losses,
-                'epsilons': all_epsilons
-            })
-    
-    # Save final model
-    os.makedirs(save_dir, exist_ok=True)
+            agent.save(checkpoint_path, extra_data=training_state())
+
     model_path = os.path.join(save_dir, f"{model_name}.pt")
-    
-    extra_save_data = {
-        'training_config': training_config,
-        'episode': start_episode + episodes,
-        'rewards': all_rewards,
-        'losses': all_losses,
-        'epsilons': all_epsilons,
-        'hyperparameters': {
-            'learning_rate': learning_rate,
-            'gamma': gamma,
-            'epsilon_min': epsilon_min,
-            'epsilon_decay': epsilon_decay,
-            'batch_size': batch_size,
-            'buffer_size': buffer_size,
-            'use_fuzzy_adaptive': use_fuzzy_adaptive
-        }
-    }
-    
-    if use_fuzzy_adaptive and all_fuzzy_metrics:
-        extra_save_data['fuzzy_metrics_history'] = all_fuzzy_metrics
-    
-    agent.save(model_path, extra_data=extra_save_data)
-    
+    agent.save(model_path, extra_data=training_state())
+
     # Save training plot
     plot_path = os.path.join(save_dir, f"{model_name}_training.png")
     try:
+        from src.utils.visualization import plot_training_results
         plot_training_results(
             all_rewards, all_losses, all_epsilons,
             title=f"Training: {model_name}",
@@ -339,6 +372,8 @@ def train_agent(
     # Compute final statistics
     results = {
         'model_name': model_name,
+        'training_config': training_config,
+        'episode_traces': episode_traces,
         'total_episodes': start_episode + episodes,
         'final_epsilon': agent.epsilon,
         'avg_reward_last_100': np.mean(all_rewards[-100:]) if len(all_rewards) >= 100 else np.mean(all_rewards),

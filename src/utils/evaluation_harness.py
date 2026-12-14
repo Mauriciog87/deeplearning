@@ -2,6 +2,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field, asdict
 from math import isfinite, log
 from random import Random
+from hashlib import file_digest
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from src.engine.prediction_engine import FullPrediction, PredictionEngine, PredictorType
@@ -9,11 +11,11 @@ from src.probabilities import FAIR_PROBABILITY, validate_probabilities, Availabi
 from src.settlement import settle_bet, settle_action
 from src.expected_value import choose_expected_value_action
 from src.utils.sequential_inference import MonitoringBudget, MultinomialMonitor
-from src.datasets import as_sessions, dataset_manifest
+from src.datasets import as_sessions, dataset_manifest, validate_policy_partition
+from src.utils.temporal_controls import TemporalControls
 from src.utils.temporal_statistics import adaptive_bins, calibration_error, block_bootstrap_indices
 from src.utils.calibration import CalibrationBound, fixed_bin_calibration_bound
 from src.utils.joint_calibration import JointCalibrationMonitor
-from src.utils.recalibration import CALIBRATORS, ProbabilityCalibrator
 import numpy as np
 import platform
 from importlib.metadata import version, PackageNotFoundError
@@ -28,6 +30,8 @@ MODEL_ORDER = [
     "consensus",
     "fair",
     "rolling_frequency",
+    "repetition",
+    "markov",
     "last_n",
     "hot",
     "random",
@@ -85,8 +89,10 @@ class EvaluationConfig:
             raise ValueError('Unknown model requested')
         if self.lstm_representation not in ('one_hot', 'ordinal'):
             raise ValueError('LSTM representation must be one_hot or ordinal')
-        if set(self.recalibrators) - set(CALIBRATORS) or len(set(self.recalibrators)) != len(self.recalibrators):
-            raise ValueError('Recalibrators must be known and unique')
+        if self.recalibrators:
+            from src.utils.recalibration import CALIBRATORS
+            if set(self.recalibrators) - set(CALIBRATORS) or len(set(self.recalibrators)) != len(self.recalibrators):
+                raise ValueError('Recalibrators must be known and unique')
         if self.recalibrators and (not isinstance(self.calibration_window, int) or self.calibration_window < 20
                                   or self.training_window - self.calibration_window < 20):
             raise ValueError('Recalibration requires at least 20 calibration observations and 20 preceding training observations')
@@ -160,6 +166,8 @@ class ModelComparisonSummary:
     lower: float = 0.0
     upper: float = 0.0
     positive_bootstrap_fraction: float = 0.0
+    paired_rows: int = 0
+    paired_spins: int = 0
 
 
 @dataclass
@@ -215,12 +223,23 @@ class WalkForwardEvaluationResult:
     model_statuses: List[Dict] = field(default_factory=list)
 
 
+def _checkpoint_hash(path):
+    if not path or not Path(path).is_file():
+        return None
+    with Path(path).open('rb') as stream:
+        return file_digest(stream, 'sha256').hexdigest()
+
+
 def evaluate_walk_forward(numbers, config: Optional[EvaluationConfig] = None, cancel_event=None) -> WalkForwardEvaluationResult:
     config = config or EvaluationConfig()
     sessions = as_sessions(numbers)
     manifest = {'schema_version': 3, 'dataset': dataset_manifest(sessions),
                 'config': asdict(config), 'seeds': [config.seed + run for run in range(config.runs)],
                 'python': platform.python_version(), 'packages': {}, 'partitions': [], 'calibration_fits': [], 'online_recalibration': [],
+                'checkpoint_sha256': _checkpoint_hash(config.model_path),
+                'temporal_controls': 'Repetition and Markov fit on training IDs only, then use the last observed number with frozen parameters.',
+                'forecast_aliases': {'bias': 'rolling_frequency when active with default smoothing',
+                                     'consensus': 'identical to its sole active component when only one is available'},
                 'log_loss_probability_floor': EPSILON,
                 'interval_assumptions': 'Conditional on this dataset; approximately stationary circular temporal blocks within sessions, shared across resampled training seeds. Not evidence of future profit.'}
     manifest['calibration_inference'] = {
@@ -270,6 +289,7 @@ def evaluate_walk_forward(numbers, config: Optional[EvaluationConfig] = None, ca
             test_end = test_start + config.testing_window
             fit_end = test_start - config.calibration_window if config.recalibrators else test_start
             train_data = list(session.numbers[start:fit_end])
+            controls = TemporalControls.fit(train_data) if config.include_baselines else None
             manifest['partitions'].append({'fold': fold, 'session_id': session.session_id,
                 'train_spin_ids': list(session.spin_ids[start:fit_end]),
                 'calibration_spin_ids': list(session.spin_ids[fit_end:test_start]),
@@ -328,7 +348,7 @@ def evaluate_walk_forward(numbers, config: Optional[EvaluationConfig] = None, ca
                             emitted.append(PredictionEvaluationRow(fold, index, 'dqn', actual, None, None, {}, [], 0,
                                                                   kind='policy', action=decision.action))
                     if config.include_baselines:
-                        emitted.extend(_baseline_rows(engine.history, fold, index, actual, config, rng))
+                        emitted.extend(_baseline_rows(engine.history, fold, index, actual, config, rng, controls))
                         emitted.append(PredictionEvaluationRow(fold, index, 'pass', actual, None, None, {}, [], 0,
                                                               kind='policy', action=46))
                         probabilities = _rolling_frequency_probs(engine.history)
@@ -364,6 +384,8 @@ def evaluate_walk_forward(numbers, config: Optional[EvaluationConfig] = None, ca
             for model, online in models.items():
                 manifest['online_recalibration'].append({'session_id': session.session_id, 'run_id': run,
                     'model': model, 'report': online.snapshot(), 'state': online.to_state()})
+    if _checkpoint_hash(config.model_path) != manifest['checkpoint_sha256']:
+        raise ValueError('Policy checkpoint changed during evaluation')
     keys = [(row.run_id, row.session_id, row.spin_id, row.model) for row in rows]
     if len(keys) != len(set(keys)):
         raise ValueError('An observation was evaluated twice for the same model and run')
@@ -379,6 +401,7 @@ def evaluate_walk_forward(numbers, config: Optional[EvaluationConfig] = None, ca
 def _fit_calibrators(engine, session, fit_end, test_start, fold, run, config, reports, cancel_event):
     if not config.recalibrators:
         return {}
+    from src.utils.recalibration import ProbabilityCalibrator
     forecasts = defaultdict(list)
     for index in range(fit_end, test_start):
         if cancel_event is not None and cancel_event.is_set():
@@ -415,18 +438,10 @@ def _check_policy_partition(engine, session, test_start, test_end, config):
     reason = decision.status.reason if decision.action is None else None
     metadata = engine.policy_metadata.get('training_config', {})
     if not reason and metadata.get('data_source') == 'real':
-        partition = metadata.get('partition') or {}
-        records = partition.get('dataset', {}).get('sessions', [])
-        original = next((item for item in records if item['session_id'] == session.session_id), None)
-        split = next((item for item in partition.get('partitions', []) if item['session_id'] == session.session_id), None)
-        if original is None or split is None or original['source'] != session.source:
-            reason = 'Checkpoint dataset provenance does not cover this session'
-        else:
-            original_numbers = dict(zip(original['spin_ids'], original['numbers']))
-            if any(original_numbers.get(spin_id) != number for spin_id, number in zip(session.spin_ids, session.numbers)):
-                reason = 'Checkpoint and evaluation observations do not match'
-            elif set(split['train_spin_ids']) & set(session.spin_ids[test_start:test_end]):
-                reason = 'Checkpoint training observations overlap this test fold'
+        try:
+            validate_policy_partition(session, metadata.get('partition'), test_start, test_end)
+        except ValueError as error:
+            reason = str(error)
     elif not reason and metadata.get('data_source') != 'simulated':
         reason = 'Checkpoint has no verifiable training provenance'
     engine.statuses[PredictorType.DQN] = ModelStatus(Availability.UNAVAILABLE, reason) if reason else decision.status
@@ -449,6 +464,10 @@ def format_evaluation_report(result: WalkForwardEvaluationResult) -> str:
                      f'{value(summary.log_loss):>8} {value(summary.brier):>8} {value(summary.roi, True):>8}')
         if summary.reason:
             lines.append(f'  {summary.reason}')
+        if summary.spins:
+            lines.append(f'  Unique spins {summary.spins}, coverage {summary.activation_rate:.1%}')
+            if model in result.manifest.get('forecast_aliases', {}):
+                lines.append(f"  Forecast alias if applicable — {result.manifest['forecast_aliases'][model]}")
         if summary.net_profit is not None:
             lines.append(f'  Profit/run: {summary.net_profit:.2f}; exposure/run: {summary.total_stake:.2f}; max drawdown: {summary.max_drawdown:.2f}')
     if result.config.compute_intervals:
@@ -484,7 +503,7 @@ def format_evaluation_report(result: WalkForwardEvaluationResult) -> str:
     for model, summary in result.per_model_summaries.items():
         for metric, comparison in summary.comparisons.items():
             lines.append(f'{model} {metric}: delta {value(comparison.delta_mean)} '
-                         f'[{value(comparison.lower)}, {value(comparison.upper)}]')
+                         f'[{value(comparison.lower)}, {value(comparison.upper)}] over {comparison.paired_spins} shared spins')
     lines.extend(_format_ope_readiness(result.ope_readiness))
     return '\n'.join(lines)
 
@@ -658,9 +677,14 @@ def _baseline_rows(
     actual: int,
     config: EvaluationConfig,
     rng: Random,
+    controls: TemporalControls,
 ) -> List[PredictionEvaluationRow]:
     return [
         _row_from_probs(fold, index, "fair", actual, _fair_probs(), config),
+        _row_from_probs(fold, index, "repetition", actual,
+                        controls.repetition_probabilities(history[-1]), config),
+        _row_from_probs(fold, index, "markov", actual,
+                        controls.markov_probabilities(history[-1]), config),
         _row_from_probs(
             fold,
             index,
@@ -898,11 +922,13 @@ def _attach_model_comparisons(summaries, grouped, config, cancel_event=None):
                     raise RuntimeError('Evaluation cancelled')
                 for metric, value in deltas([paired[index] for index in indices], [references[index] for index in indices]).items():
                     sampled[metric].append(value)
+        paired_spins = len({(row.session_id, row.spin_id or row.index) for row in paired})
         for metric, point in points.items():
             interval = _interval(point, sampled[metric], config)
             fraction = sum(value > 0 for value in sampled[metric]) / len(sampled[metric]) if sampled[metric] else None
             summaries[model].comparisons[metric] = ModelComparisonSummary(
-                model, config.comparison_baseline, metric, point, interval.lower, interval.upper, fraction)
+                model, config.comparison_baseline, metric, point, interval.lower, interval.upper, fraction,
+                paired_rows=len(paired), paired_spins=paired_spins)
 
 
 def _confidence_interval(values: List[float], confidence_level: float) -> Tuple[float, float]:

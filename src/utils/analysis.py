@@ -5,9 +5,11 @@ Provides statistical analysis, transition matrices, and pattern detection.
 """
 
 import numpy as np
-import matplotlib.pyplot as plt
 from typing import List, Dict, Any, Optional, Tuple
 from collections import Counter
+
+from src.utils.randomization import uniformity_test
+from src.utils.temporal_statistics import binary_runs_test
 
 
 # Roulette constants
@@ -50,26 +52,19 @@ def compute_chi_square(numbers: List[int]) -> Dict[str, Any]:
     Returns:
         dict with chi_square value, p_value estimate, and is_uniform flag
     """
-    n = len(numbers)
-    expected = n / 37
-    
-    observed = Counter(numbers)
-    chi_sq = sum(
-        (observed.get(i, 0) - expected) ** 2 / expected
-        for i in range(37)
-    )
-    
-    # Critical value for df=36, alpha=0.05 is 50.998
-    # Critical value for df=36, alpha=0.01 is 58.619
-    
+    chi_sq, p_value, method = uniformity_test(numbers)
+    asymptotic = method == 'chi-square asymptotic'
     return {
         "chi_square": chi_sq,
         "degrees_of_freedom": 36,
-        "critical_value_95": 50.998,
-        "critical_value_99": 58.619,
-        "is_uniform_95": chi_sq < 50.998,
-        "is_uniform_99": chi_sq < 58.619,
-        "sample_size": n
+        "critical_value_95": 50.998 if asymptotic else None,
+        "critical_value_99": 58.619 if asymptotic else None,
+        "p_value": p_value,
+        "method": method,
+        # Legacy flags denote non-rejection, not a guarantee of uniformity.
+        "is_uniform_95": p_value >= .05,
+        "is_uniform_99": p_value >= .01,
+        "sample_size": len(numbers)
     }
 
 
@@ -108,34 +103,14 @@ def compute_runs_test(numbers: List[int]) -> Dict[str, Any]:
     A "run" is a sequence of consecutive same values (or same category).
     This tests if there are too many or too few runs.
     """
-    # Convert to binary (above/below median)
+    if len(numbers) < 3 or len(set(numbers)) == 1:
+        return {"p_value": None, "method": "insufficient variation", "is_random_95": None, "is_random_99": None}
     median = np.median(numbers)
     binary = [1 if n > median else 0 for n in numbers]
-    
-    # Count runs
-    runs = 1
-    for i in range(1, len(binary)):
-        if binary[i] != binary[i-1]:
-            runs += 1
-    
-    # Count n1 (above median) and n2 (below median)
-    n1 = sum(binary)
-    n2 = len(binary) - n1
-    
-    # Expected runs and variance
-    expected_runs = (2 * n1 * n2) / (n1 + n2) + 1
-    var_runs = (2 * n1 * n2 * (2 * n1 * n2 - n1 - n2)) / ((n1 + n2) ** 2 * (n1 + n2 - 1))
-    
-    # Z-score
-    z_score = (runs - expected_runs) / np.sqrt(var_runs) if var_runs > 0 else 0
-    
-    return {
-        "runs": runs,
-        "expected_runs": expected_runs,
-        "z_score": z_score,
-        "is_random_95": abs(z_score) < 1.96,  # 95% confidence
-        "is_random_99": abs(z_score) < 2.58,  # 99% confidence
-    }
+    if not any(binary):
+        return {"p_value": None, "method": "insufficient variation", "is_random_95": None, "is_random_99": None}
+    test = binary_runs_test(binary)
+    return dict(test, is_random_95=test['p_value'] >= .05, is_random_99=test['p_value'] >= .01)
 
 
 def analyze_streaks(numbers: List[int]) -> Dict[str, Any]:
@@ -224,7 +199,7 @@ def compute_hot_cold_numbers(
     threshold_cold = expected * 0.5
     
     hot = [(n, count) for n, count in recent_counts.items() if count >= threshold_hot]
-    cold = [(n, 0) for n in range(37) if recent_counts.get(n, 0) <= threshold_cold]
+    cold = [(n, recent_counts[n]) for n in range(37) if recent_counts[n] <= threshold_cold]
     
     # Sort by count
     hot = sorted(hot, key=lambda x: x[1], reverse=True)
@@ -341,6 +316,8 @@ def plot_transition_matrix(
     show: bool = True
 ):
     """Plot the transition matrix as a heatmap."""
+    import matplotlib.pyplot as plt
+
     matrix = compute_transition_matrix(numbers)
     
     fig, ax = plt.subplots(figsize=(12, 10))
@@ -376,6 +353,8 @@ def plot_number_distribution(
     show: bool = True
 ):
     """Plot the distribution of numbers."""
+    import matplotlib.pyplot as plt
+
     counter = Counter(numbers)
     
     fig, ax = plt.subplots(figsize=(14, 5))

@@ -10,9 +10,8 @@ The agent learns WHICH strategy to use WHEN, adapting to game state.
 import numpy as np
 from enum import Enum, auto
 from typing import List, Dict, Tuple, Optional, Any
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, asdict, replace
 from collections import defaultdict
-import random
 from ..checkpoints import atomic_save, load_checkpoint, capture_rng, restore_rng, SCHEMA_VERSION, OBSERVATION_VERSION
 
 
@@ -68,6 +67,23 @@ class HHState:
     def state_space_size(cls) -> int:
         """Total number of possible states."""
         return 3 * 3 * 2 * 3 * 2  # 108 states
+
+
+@dataclass(frozen=True)
+class HHDecision:
+    """One transition starts at the state that selected the heuristic."""
+    state: Tuple[int, ...]
+    heuristic: LLHType
+    action: Optional[int] = None
+    stake: float = 0.0
+
+
+def observe_bias(agent, analyzer, outcome):
+    """Update a sequential monitor once per observed outcome, without fitting reports."""
+    analyzer.add_spin(outcome)
+    if analyzer.total_spins % 50 == 0 and analyzer.total_spins >= int(analyzer.min_spins):
+        rejected = analyzer.sequential_evidence()['rejected']
+        agent.set_bias_detected(rejected, analyzer.get_recommended_bets()[:3] if rejected else [])
 
 
 class LowLevelHeuristic:
@@ -361,6 +377,7 @@ class HyperHeuristicAgent:
         # Current state tracking
         self.current_hh_state: HHState = HHState()
         self.current_llh: Optional[LLHType] = None
+        self._decision: Optional[HHDecision] = None
         self.bias_detected: bool = False
         
         # Statistics
@@ -414,9 +431,18 @@ class HyperHeuristicAgent:
         return state
     
     def select_llh(self, explore: bool = True) -> LLHType:
-        """Select a Low-Level Heuristic using epsilon-greedy Q-Learning."""
+        """Select exactly once until update, including callers that select explicitly."""
+        if self._decision is not None:
+            return self._decision.heuristic
         self.current_hh_state = self._compute_hh_state()
-        state_key = self.current_hh_state.to_tuple()
+        selected = self._choose_llh(self.current_hh_state, explore)
+        self._decision = HHDecision(self.current_hh_state.to_tuple(), selected)
+        self.current_llh = selected
+        self.llh_selection_history.append(selected)
+        return selected
+
+    def _choose_llh(self, state: HHState, explore: bool) -> LLHType:
+        state_key = state.to_tuple()
         
         # Epsilon-greedy selection
         if explore and self.rng.random() < self.epsilon:
@@ -428,8 +454,6 @@ class HyperHeuristicAgent:
             best_llhs = [llh for llh, q in q_values.items() if q == max_q]
             selected = self.rng.choice(best_llhs)
         
-        self.current_llh = selected
-        self.llh_selection_history.append(selected)
         return selected
     
     def select_action(self, explore: bool = True) -> Tuple[int, float]:
@@ -439,17 +463,19 @@ class HyperHeuristicAgent:
         Returns:
             Tuple of (action_index, bet_amount)
         """
-        if self.current_llh is None:
+        if self._decision is None:
             self.select_llh(explore)
-        self.current_hh_state = self._compute_hh_state()
-        
-        llh = self.llhs[self.current_llh]
+        if self._decision.action is not None:
+            return self._decision.action, self._decision.stake
+
+        llh = self.llhs[self._decision.heuristic]
         action = llh.select_action(self.bankroll, self.base_bet)
         bet_amount = llh.get_bet_amount(self.bankroll, self.base_bet)
         
         if action == 46 or bet_amount > self.bankroll or bet_amount <= 0:
-            return 46, 0.0
-        return int(action), float(bet_amount)
+            action, bet_amount = 46, 0.0
+        self._decision = replace(self._decision, action=int(action), stake=float(bet_amount))
+        return self._decision.action, self._decision.stake
     
     def update(self, outcome: int, action: int, reward: float, *, learn: bool = True, terminated: bool = False, truncated: bool = False):
         """
@@ -460,6 +486,10 @@ class HyperHeuristicAgent:
             action: The action that was taken
             reward: The reward received
         """
+        # A new bias signal or a different heuristic cannot change the credited state.
+        if self._decision is not None:
+            self.current_hh_state = HHState(*self._decision.state)
+            self.current_llh = self._decision.heuristic
         # Update histories
         self.spin_history.append(outcome)
         self.reward_history.append(reward)
@@ -518,14 +548,8 @@ class HyperHeuristicAgent:
         
         self.total_steps += 1
         
-        # Check if we should switch LLH (every 5 steps or on big loss)
-        should_switch = (
-            self.total_steps % 5 == 0 or
-            (self.current_llh and self.llh_states[self.current_llh].consecutive_losses >= 3)
-        )
-        
-        if should_switch and not (terminated or truncated):
-            self.select_llh(explore=learn)
+        # The next call to select_action owns the next decision, even at step 5.
+        self._decision = None
         return new_state
     
     def set_bias_detected(self, detected: bool, hot_numbers: Optional[List[int]] = None):
@@ -540,6 +564,7 @@ class HyperHeuristicAgent:
         self.spin_history.clear()
         self.current_llh = None
         self.current_hh_state = HHState()
+        self._decision = None
         self.total_episodes += 1
         
         # Reset progressive betting systems
@@ -597,6 +622,8 @@ class HyperHeuristicAgent:
                                'rng': llh.rng.bit_generator.state} for key, llh in self.llhs.items()},
             'current_llh': self.current_llh.name if self.current_llh else None,
             'current_hh_state': asdict(self.current_hh_state),
+            'decision': (dict(asdict(self._decision), heuristic=self._decision.heuristic.name)
+                         if self._decision is not None else None),
             'llh_selection_history': [llh.name for llh in self.llh_selection_history],
             'rng': self.rng.bit_generator.state,
             'global_rng': capture_rng(include_torch=neural),
@@ -632,6 +659,10 @@ class HyperHeuristicAgent:
             llh.rng.bit_generator.state = value['rng']
         agent.current_llh = LLHType[state['current_llh']] if state['current_llh'] else None
         agent.current_hh_state = HHState(**state['current_hh_state'])
+        decision = state.get('decision')
+        if decision is not None:
+            agent._decision = HHDecision(tuple(decision['state']), LLHType[decision['heuristic']],
+                                         decision['action'], decision['stake'])
         agent.llh_selection_history = [LLHType[name] for name in state['llh_selection_history']]
         agent.rng.bit_generator.state = state['rng']
         agent.extra = state['extra']
@@ -664,7 +695,7 @@ class DQNHyperHeuristic(HyperHeuristicAgent):
         device: str = 'auto',
         **kwargs
     ):
-        super().__init__(**kwargs)
+        super().__init__(learning_rate=learning_rate, **kwargs)
         self.network_config = {'state_dim': state_dim, 'hidden_dim': hidden_dim, 'learning_rate': learning_rate}
         
         try:
@@ -724,48 +755,32 @@ class DQNHyperHeuristic(HyperHeuristicAgent):
         ]
         return torch.FloatTensor(features).unsqueeze(0).to(self.device)
     
-    def select_llh(self, explore: bool = True) -> LLHType:
+    def _choose_llh(self, state: HHState, explore: bool) -> LLHType:
         """Select LLH using DQN."""
-        if not self.torch_available:
-            return super().select_llh(explore)
-        
         import torch
-        
-        self.current_hh_state = self._compute_hh_state()
-        state_tensor = self._state_to_tensor(self.current_hh_state)
         
         # Epsilon-greedy
         if explore and self.rng.random() < self.epsilon:
             selected_idx = self.rng.integers(0, len(LLHType))
         else:
             with torch.no_grad():
-                q_values = self.q_network(state_tensor)
+                q_values = self.q_network(self._state_to_tensor(state))
                 selected_idx = q_values.argmax().item()
         
-        self.current_llh = list(LLHType)[selected_idx]
-        self.llh_selection_history.append(self.current_llh)
-        return self.current_llh
+        return list(LLHType)[selected_idx]
     
     def update(self, outcome: int, action: int, reward: float, *, learn: bool = True, terminated: bool = False, truncated: bool = False):
         """Update with experience replay for DQN."""
-        if not self.torch_available:
-            return super().update(outcome, action, reward)
-        
-        import torch
-        
-        old_state = self.current_hh_state
-        executed_llh = self.current_llh
-        
-        # Call parent update for history and stats
+        # Parent binds current_hh_state/current_llh to the completed decision.
         new_state = super().update(outcome, action, reward, learn=learn, terminated=terminated, truncated=truncated)
         if not learn:
             return new_state
         
         # Store experience
-        if executed_llh:
-            llh_idx = list(LLHType).index(executed_llh)
+        if self.current_llh:
+            llh_idx = list(LLHType).index(self.current_llh)
             self.replay_buffer.append((
-                old_state, llh_idx, reward, new_state, terminated
+                self.current_hh_state, llh_idx, reward, new_state, terminated
             ))
             
             if len(self.replay_buffer) > self.buffer_size:
@@ -778,6 +793,7 @@ class DQNHyperHeuristic(HyperHeuristicAgent):
         # Update target network
         if self.total_steps % self.update_target_every == 0:
             self.target_network.load_state_dict(self.q_network.state_dict())
+        return new_state
     
     def _train_step(self):
         """Perform one training step."""

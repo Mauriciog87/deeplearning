@@ -5,7 +5,6 @@ from numbers import Integral
 from pathlib import Path
 
 import numpy as np
-from scipy.special import logsumexp, xlogy
 
 from src.checkpoints import atomic_save
 from src.probabilities import validate_probabilities
@@ -63,7 +62,7 @@ class MultinomialMonitor:
 
     @property
     def log_marginal(self):
-        return float(logsumexp(self._log_marginals) - log(len(self.prior_strengths)))
+        return float(np.logaddexp.reduce(self._log_marginals) - log(len(self.prior_strengths)))
 
     @property
     def log_evidence(self):
@@ -98,8 +97,9 @@ class MultinomialMonitor:
             return 0.0, 1.0
         successes = int(self.counts[selected].sum())
         failures = count - successes
-        offset = float(np.sum(xlogy(self.counts, self.counts))
-                       - xlogy(successes, successes) - xlogy(failures, failures))
+        # Counts are integers. Using log(max(1, n)) gives 0 log 0 = 0.
+        offset = float(self.counts @ np.log(np.maximum(self.counts, 1))
+                       - successes * log(max(1, successes)) - failures * log(max(1, failures)))
         target = self.log_marginal + log(self.alpha) - offset
         if successes == 0:
             return 0.0, -float(np.expm1(target / failures))

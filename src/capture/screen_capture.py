@@ -4,7 +4,6 @@ from typing import Optional, Callable, Tuple, List
 from dataclasses import dataclass
 import numpy as np
 from PIL import Image
-import mss
 
 _mss_lock = threading.Lock()
 
@@ -26,6 +25,8 @@ class CaptureRegion:
 
 
 def _capture_region(region: dict) -> Optional[Image.Image]:
+    import mss
+
     with _mss_lock:
         try:
             sct = mss.mss()
@@ -39,6 +40,8 @@ def _capture_region(region: dict) -> Optional[Image.Image]:
 
 
 def _capture_full_screen() -> Optional[Image.Image]:
+    import mss
+
     with _mss_lock:
         try:
             sct = mss.mss()
@@ -56,6 +59,7 @@ class ScreenCapture:
     
     def __init__(self):
         self.region: Optional[CaptureRegion] = None
+        self.watch_region: Optional[CaptureRegion] = None
         self.last_image: Optional[np.ndarray] = None
         self.is_monitoring = False
         self.monitor_thread: Optional[threading.Thread] = None
@@ -104,15 +108,18 @@ class ScreenCapture:
         self, 
         on_change: Callable[[Image.Image], None],
         check_interval: float = 0.5,
-        change_threshold: float = 0.05
+        change_threshold: float = 0.05,
+        watch_region: Optional[CaptureRegion] = None,
     ):
         if self.region is None:
             raise ValueError("Region not set. Call set_region first.")
         if self.monitor_thread and self.monitor_thread.is_alive():
             raise RuntimeError('Previous capture thread is still running')
+        import mss  # Fail here if the display backend is missing, before starting a worker.
         self.stop_event.clear()
         
         self.on_change_callback = on_change
+        self.watch_region = watch_region
         self.check_interval = check_interval
         self.change_threshold = change_threshold
         self.is_monitoring = True
@@ -135,7 +142,8 @@ class ScreenCapture:
         waiting_for_stable = False
         
         while self.is_monitoring:
-            img = self.capture()
+            img = (_capture_region(self.watch_region.to_mss_monitor())
+                   if self.watch_region is not None else self.capture())
             if img is None:
                 self.stop_event.wait(self.check_interval)
                 continue
@@ -167,6 +175,8 @@ class ScreenCapture:
             self.stop_event.wait(self.check_interval)
     
     def get_monitors_info(self) -> List[dict]:
+        import mss
+
         with _mss_lock:
             sct = mss.mss()
             monitors = sct.monitors
@@ -177,7 +187,9 @@ class ScreenCapture:
 class RegionSelector:
     
     @staticmethod
-    def select_region_interactive() -> Optional[CaptureRegion]:
+    def select_region_interactive(*, on_reference: Optional[Callable] = None) -> Optional[CaptureRegion]:
+        import mss
+
         try:
             import tkinter as tk
             from PIL import ImageTk
@@ -257,4 +269,8 @@ class RegionSelector:
         root.mainloop()
         root.destroy()
         
-        return selection["region"]
+        region = selection["region"]
+        if region is not None and on_reference is not None:
+            left, top = region.x - offset_x, region.y - offset_y
+            on_reference(screenshot.crop((left, top, left + region.width, top + region.height)))
+        return region

@@ -2,6 +2,8 @@ import customtkinter as ctk
 from typing import Optional, List
 from pathlib import Path
 import threading
+from tempfile import TemporaryDirectory
+from src.output_files import atomic_bytes_output
 from queue import SimpleQueue, Empty
 from src.datasets import EvaluationSession
 from src.utils.evaluation_harness import EvaluationConfig, evaluate_walk_forward, format_evaluation_report
@@ -47,6 +49,7 @@ class RouletteGUI(ctk.CTk):
         self._closing = False
         self.engine = PredictionEngine(model_path=model_path, device=device)
         self.current_session_id: Optional[int] = None
+        self._pending_prediction_ids = ()
         
         self._setup_grid()
         self._create_widgets()
@@ -156,8 +159,10 @@ class RouletteGUI(ctk.CTk):
     def _load_session_data(self, session_id: int):
         session = self.db.get_session(session_id)
         if not session:
+            self.status_bar.set_status("Session no longer exists. Reload the session list.")
             return
-        
+        self.current_session_id = session_id
+        self.session_panel.session_var.set(self.session_panel.label({'id': session.id, 'name': session.name}))
         numbers = [spin.number for spin in session.spins]
         self._cancel_jobs()
         self.engine.load_history(numbers, session_id=session_id)
@@ -174,14 +179,10 @@ class RouletteGUI(ctk.CTk):
         
         self._update_predictions()
     
-    def _on_session_change(self, session_name: str):
-        sessions = self._get_sessions()
-        for s in sessions:
-            if s["name"] == session_name:
-                self.current_session_id = s["id"]
-                self._load_session_data(self.current_session_id)
-                break
-    
+    def _on_session_change(self, session_id: int):
+        if session_id is not None:
+            self._load_session_data(session_id)
+
     def _on_new_session(self, emit_initial=True):
         dialog = ctk.CTkInputDialog(
             text="Enter session name:",
@@ -198,7 +199,10 @@ class RouletteGUI(ctk.CTk):
             
             sessions = self._get_sessions()
             self.session_panel.update_sessions(sessions)
-            self.session_panel.session_var.set(name)
+            self.session_panel.session_var.set(self.session_panel.label({'id': session.id, 'name': name}))
+            self._pending_prediction_ids = ()
+            self.number_input.update_last_numbers([])
+            self.individual_predictions.clear()
             self.session_panel.set_spin_count(0)
             
             self.prediction_display.clear()
@@ -213,12 +217,16 @@ class RouletteGUI(ctk.CTk):
         if not sessions:
             return
         
-        self._on_session_change(self.session_panel.session_var.get())
+        self._on_session_change(self.session_panel.selected_id())
     
     def _on_delete_session(self):
         if self.current_session_id is None:
             return
         
+        session_id = self.current_session_id
+        if self.session_panel.selected_id() != session_id:
+            self.status_bar.set_status("Reload the selected session first.")
+            return
         session_name = self.session_panel.session_var.get()
         
         dialog = ctk.CTkInputDialog(
@@ -227,8 +235,8 @@ class RouletteGUI(ctk.CTk):
         )
         result = dialog.get_input()
         
-        if result and result.upper() == "DELETE":
-            self.db.delete_session(self.current_session_id)
+        if result and result.upper() == "DELETE" and session_id == self.current_session_id:
+            self.db.delete_session(session_id)
             
             self.current_session_id = None
             self._cancel_jobs()
@@ -238,9 +246,13 @@ class RouletteGUI(ctk.CTk):
             self.session_panel.update_sessions(sessions)
             
             if sessions:
-                self._on_session_change(sessions[0]['name'])
+                self._on_session_change(sessions[0]['id'])
             else:
                 self.session_panel.set_spin_count(0)
+                self._pending_prediction_ids = ()
+                self.number_input.update_last_numbers([])
+                self.individual_predictions.clear()
+                self.policy_label.configure(text="DQN policy: no active session")
                 self.prediction_display.clear()
                 self.probability_bars.clear()
                 self.top_numbers_fan.clear()
@@ -252,7 +264,14 @@ class RouletteGUI(ctk.CTk):
             if self.current_session_id is None:
                 return
         try:
-            self.db.add_spin(self.current_session_id, number)
+            if self._pending_prediction_ids is None:
+                raise ValueError("Forecasts were not recorded")
+            self.db.add_spin(self.current_session_id, number, expected_count=len(self.engine.history),
+                             expected_prediction_ids=self._pending_prediction_ids)
+        except ValueError as error:
+            self._load_session_data(self.current_session_id)
+            self.status_bar.set_status(f'Number not saved. {error}. Check the session and retry.')
+            return
         except Exception as error:
             self.status_bar.set_status(f'Number was not saved: {error}')
             return
@@ -263,9 +282,22 @@ class RouletteGUI(ctk.CTk):
         self._update_stats_display()
 
     def _update_predictions(self):
-        predictions = self.engine.predict_all()
-        
-        for pred_type, pred in predictions.items():
+        emitted, consensus = self.engine.live_forecasts()
+        if self.current_session_id is not None:
+            try:
+                self._pending_prediction_ids = self.db.emit_predictions(
+                    self.current_session_id, emitted, expected_count=len(self.engine.history))
+            except Exception as error:
+                self._pending_prediction_ids = None
+                self.status_bar.set_status(f'Predictions were not saved. {error}')
+                self.prediction_display.clear()
+                self.probability_bars.clear()
+                self.top_numbers_fan.clear()
+                self.individual_predictions.clear()
+                self.policy_label.configure(text='Reload session before continuing')
+                return
+        for pred_type in (PredictorType.LSTM, PredictorType.EXTRA_TREES, PredictorType.BIAS):
+            pred = emitted.get(pred_type.value)
             if pred is not None:
                 self.individual_predictions.update_predictor(
                     pred_type.value,
@@ -280,33 +312,21 @@ class RouletteGUI(ctk.CTk):
                     status=self.engine.statuses[pred_type].state.value
                 )
         
-        consensus = self.engine.get_consensus_prediction(predictions)
-        if self.current_session_id is not None:
-            emitted = dict(predictions)
-            emitted[consensus.predictor] = consensus
-            try:
-                self.db.emit_predictions(self.current_session_id, emitted, expected_count=len(self.engine.history))
-            except Exception as error:
-                self.status_bar.set_status(f'Predictions were not saved: {error}')
-                self.prediction_display.clear()
-                return
         decision = self.engine.get_policy_decision()
         if decision.action is None:
-            self.policy_label.configure(text=f'DQN policy: {decision.status.state.value} — {decision.status.reason}')
+            self.policy_label.configure(text=f'DQN policy: {decision.status.state.value} â€” {decision.status.reason}')
         else:
             action = 'PASS' if decision.action == 46 else str(decision.action)
-            self.policy_label.configure(text=f'DQN policy: action {action}, stake {decision.stake:g}')
+            self.policy_label.configure(text=f'DQN hypothetical (balance 1000/1000, unit 1) · action {action}, stake {decision.stake:g}')
         
-        if consensus is None:
-            self.prediction_display.clear()
-            self.probability_bars.clear()
-            self.top_numbers_fan.clear()
-            return
+        source = "Fair baseline" if consensus.predictor == PredictorType.FAIR else "Consensus"
+        if source == "Consensus" and len(emitted) == 2:
+            source = next(name for name in emitted if name != 'consensus') + ' (single model)'
         
         self.prediction_display.update_prediction(
             number=consensus.number.value,
             confidence=consensus.number.probability,
-            predictor="Fair baseline" if consensus.predictor == PredictorType.FAIR else "Consensus",
+            predictor=source,
             top_numbers=consensus.top_numbers[:3]
         )
         
@@ -410,7 +430,19 @@ class RouletteGUI(ctk.CTk):
         elif kind == 'backtest':
             self._backtest_finished(result)
         else:
-            self._heatmaps_finished(result, None)
+            report, files, spin_ids = result
+            session = self.db.get_session(self.current_session_id)
+            if session is None or tuple(spin.id for spin in session.spins) != spin_ids:
+                self.status_bar.set_status('Session changed. Heatmaps discarded.')
+                return
+            try:
+                for key, content in files.items():
+                    with atomic_bytes_output(report.output_paths[key], protected=[self.db.db_path]) as stream:
+                        stream.write(content)
+            except (OSError, ValueError) as error:
+                self._heatmaps_finished(None, str(error))
+                return
+            self._heatmaps_finished(report, None)
 
     def _cancel_jobs(self):
         self.engine.cancel_training()
@@ -466,11 +498,23 @@ class RouletteGUI(ctk.CTk):
             return
         numbers = [spin.number for spin in session.spins]
         session_id = session.id
+        spin_ids = tuple(spin.id for spin in session.spins)
         def work(cancel):
             from src.utils.heatmaps import HeatmapConfig, generate_heatmap_report
-            return generate_heatmap_report(numbers, HeatmapConfig(
-                output_dir=str(Path('reports') / 'heatmaps' / f'session_{session_id}'), show=False),
-                source_label=f'session {session_id}')
+            if cancel.is_set():
+                return None
+            # Keep unpublished files out of the final directory even if the GUI closes.
+            with TemporaryDirectory() as folder:
+                report = generate_heatmap_report(
+                    numbers, HeatmapConfig(output_dir=folder, show=False),
+                    source_label=f'session {session_id}')
+                if cancel.is_set():
+                    return None
+                destination = Path('reports') / 'heatmaps' / f'session_{session_id}'
+                files = {key: Path(path).read_bytes() for key, path in report.output_paths.items()}
+                report.output_paths = {key: str(destination / Path(path).name)
+                                       for key, path in report.output_paths.items()}
+                return report, files, spin_ids
         self._run_job('heatmaps', work)
 
     def _heatmaps_finished(self, result, error):

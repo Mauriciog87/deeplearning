@@ -71,9 +71,12 @@ class BacktestResult:
     consecutive_loss_histogram: Dict[int, int]
     equity_curve: List[float]
     bets: List[BetResult] = field(default_factory=list)
+    skipped_spins: int = 0
     
     @property
-    def return_pct(self) -> float:
+    def return_pct(self) -> Optional[float]:
+        if self.initial_balance == 0:
+            return None
         return ((self.final_balance - self.initial_balance) / self.initial_balance) * 100
     
     @property
@@ -309,7 +312,8 @@ def flat_bet_backtest(
             max_consecutive_wins=0,
             consecutive_loss_histogram={},
             equity_curve=equity_curve,
-            bets=bets
+            bets=bets,
+            skipped_spins=len(numbers)
         )
     
     wins = sum(1 for b in bets if b.won)
@@ -340,7 +344,8 @@ def flat_bet_backtest(
         max_consecutive_wins=streak_analysis["max_consecutive_wins"],
         consecutive_loss_histogram=streak_analysis["loss_histogram"],
         equity_curve=equity_curve,
-        bets=bets
+        bets=bets,
+        skipped_spins=len(numbers) - len(bets)
     )
 
 
@@ -380,43 +385,34 @@ def walk_forward_optimization(
         
         bet_numbers = strategy_fn(train_data)
         
-        if bet_numbers:
-            train_backtest = flat_bet_backtest(
-                train_data, bet_numbers, bet_amount, initial_balance
-            )
-            
-            test_backtest = flat_bet_backtest(
-                test_data, bet_numbers, bet_amount, test_balance
-            )
-            test_balance = test_backtest.final_balance
-            
-            period_results.append({
-                "period": len(period_results) + 1,
-                "train_start": start,
-                "train_end": start + training_window,
-                "test_start": start + training_window,
-                "test_end": start + training_window + testing_window,
-                "bet_numbers": bet_numbers,
-                "in_sample_return": train_backtest.return_pct,
-                "out_sample_return": test_backtest.return_pct,
-                "in_sample_win_rate": train_backtest.win_rate,
-                "out_sample_win_rate": test_backtest.win_rate
-            })
-            
-            in_sample_profits.append(train_backtest.total_profit)
-            out_sample_profits.append(test_backtest.total_profit)
-            all_test_bets.extend(test_backtest.bets)
+        # An empty selection or insufficient balance means PASS. Continue the
+        # timeline without replenishing the out-of-sample bankroll.
+        train_backtest = flat_bet_backtest(train_data, bet_numbers, bet_amount, initial_balance)
+        test_backtest = flat_bet_backtest(test_data, bet_numbers, bet_amount, test_balance)
+        test_balance = test_backtest.final_balance
+        period_results.append({
+            "period": len(period_results) + 1,
+            "train_start": start,
+            "train_end": start + training_window,
+            "test_start": start + training_window,
+            "test_end": start + training_window + testing_window,
+            "bet_numbers": bet_numbers,
+            "in_sample_return": train_backtest.return_pct,
+            "out_sample_return": test_backtest.return_pct,
+            "in_sample_win_rate": train_backtest.win_rate,
+            "out_sample_win_rate": test_backtest.win_rate,
+            "skipped_spins": test_backtest.skipped_spins,
+            "balance_before": test_backtest.initial_balance,
+            "balance_after": test_balance,
+        })
+        in_sample_profits.append(train_backtest.total_profit)
+        out_sample_profits.append(test_backtest.total_profit)
+        all_test_bets.extend(test_backtest.bets)
         
         start += testing_window
     
     if not period_results:
         raise ValueError("No valid periods found for walk-forward optimization")
-    
-    test_numbers = []
-    for i, result in enumerate(period_results):
-        test_numbers.extend(
-            numbers[result["test_start"]:result["test_end"]]
-        )
     
     if all_test_bets:
         equity = [initial_balance]
@@ -470,6 +466,7 @@ def walk_forward_optimization(
             bets=[]
         )
     
+    aggregate.skipped_spins = sum(period["skipped_spins"] for period in period_results)
     avg_in_sample = np.mean(in_sample_profits) if in_sample_profits else 0
     avg_out_sample = np.mean(out_sample_profits) if out_sample_profits else 0
     
@@ -592,15 +589,17 @@ def compare_strategies(
 
 def format_backtest_report(result: BacktestResult) -> str:
     """Format backtest results for display."""
+    percentage = 'N/A' if result.return_pct is None else f'{result.return_pct:+.2f}%'
     lines = [
         "═" * 50,
         "📊 BACKTEST REPORT",
         "═" * 50,
         f"Initial Balance:    ${result.initial_balance:,.2f}",
         f"Final Balance:      ${result.final_balance:,.2f}",
-        f"Total Profit:       ${result.total_profit:,.2f} ({result.return_pct:+.2f}%)",
+        f"Total Profit:       ${result.total_profit:,.2f} ({percentage})",
         "",
         f"Total Bets:         {result.total_bets}",
+        f"PASS:               {result.skipped_spins}",
         f"Wins:               {result.wins} ({result.win_rate*100:.1f}%)",
         f"Losses:             {result.losses}",
         "",

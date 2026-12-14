@@ -2,10 +2,13 @@
 import argparse
 import sys
 import os
-import csv
+from pathlib import Path
+from copy import copy
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from src.output_files import atomic_text_output, validate_output
 
 
 def get_color_emoji(color: str) -> str:
@@ -178,13 +181,7 @@ def session_list(args):
 
 def predict_mode(args):
     from src.database import RouletteRepository
-    from src.engine.prediction_engine import PredictorType, PredictionEngine
-    from src.utils.evaluation_harness import (
-        LiveModelPrediction,
-        make_fair_prediction,
-        make_last_n_prediction,
-        make_rolling_frequency_prediction,
-    )
+    from src.engine.prediction_engine import PredictionEngine
 
     repo = RouletteRepository()
 
@@ -217,29 +214,17 @@ def predict_mode(args):
 
     while True:
         try:
-            engine_predictions = engine.predict_all()
-            live_predictions = _build_live_predictions(
-                engine,
-                engine_predictions,
-                history,
-                bet_top_n,
-                last_n,
-                LiveModelPrediction,
-                PredictorType,
-                make_fair_prediction,
-                make_rolling_frequency_prediction,
-                make_last_n_prediction,
-            )
-
-            emitted = dict(engine_predictions)
-            consensus = engine.get_consensus_prediction(engine_predictions)
-            emitted[consensus.predictor] = consensus
-            for name, prediction in live_predictions.items():
-                if prediction is not None and name not in ('fair', 'consensus', 'bias'):
-                    emitted[name] = engine.prediction_from_probabilities(name, prediction.number_probs)
-            repo.db.emit_predictions(session_id, emitted, expected_count=len(history))
+            live_predictions, emitted = _build_live_predictions(engine, history, bet_top_n, last_n)
+            try:
+                pending = repo.db.emit_predictions(session_id, emitted, expected_count=len(history))
+            except ValueError as error:
+                print(f"No se pudo guardar el pronóstico. {error}")
+                return 1
             decision = engine.get_policy_decision()
-            print(f'DQN policy: {decision.action if decision.action is not None else decision.status.reason}')
+            if decision.action is None:
+                print(f"DQN: {decision.status.reason}")
+            else:
+                print(f"DQN hipotético (saldo inicial y actual 1000, unidad 1): {decision.action}")
             print(f"\n{'-' * 60}")
             print("PREDICCIONES:")
             print(_format_live_predictions(live_predictions, bet_top_n))
@@ -254,17 +239,7 @@ def predict_mode(args):
             if user_input == 'p':
                 continue
             if user_input == 'a':
-                accuracy = repo.get_prediction_accuracy(session_id)
-                if accuracy.get("total", 0) == 0:
-                    print("\nNo hay predicciones registradas aun")
-                else:
-                    print(f"\nPrecision registrada ({accuracy['total']} total):")
-                    print(f"   Numero exacto: {accuracy['number']['correct']}/{accuracy['total']} ({accuracy['number']['pct']:.1f}%)")
-                    print(f"   Color: {accuracy['color']['correct']}/{accuracy['total']} ({accuracy['color']['pct']:.1f}%)")
-                    print(f"   Paridad: {accuracy['parity']['correct']}/{accuracy['total']} ({accuracy['parity']['pct']:.1f}%)")
-                    print(f"   Alto/Bajo: {accuracy['high_low']['correct']}/{accuracy['total']} ({accuracy['high_low']['pct']:.1f}%)")
-                    print(f"   Docena: {accuracy['dozen']['correct']}/{accuracy['total']} ({accuracy['dozen']['pct']:.1f}%)")
-                    print(f"   Columna: {accuracy['column']['correct']}/{accuracy['total']} ({accuracy['column']['pct']:.1f}%)")
+                _print_session_accuracy(repo, session_id)
                 continue
 
             try:
@@ -277,8 +252,16 @@ def predict_mode(args):
                 print("Numero invalido (debe ser 0-36)")
                 continue
 
-            if session_id:
-                repo.add_number_to_session(session_id, actual)
+            try:
+                repo.add_number_to_session(session_id, actual, expected_count=len(history),
+                                           expected_prediction_ids=pending)
+            except ValueError as error:
+                print(f"No se guardó el giro. {error}. Se vuelve a cargar la sesión.")
+                if repo.db.get_session(session_id) is None:
+                    return 1
+                history = repo.get_numbers_by_session(session_id)
+                engine.load_history(history, session_id=session_id)
+                continue
 
             history.append(actual)
             engine.add_number(actual)
@@ -293,39 +276,21 @@ def predict_mode(args):
     return 0
 
 
-def _build_live_predictions(
-    engine,
-    engine_predictions,
-    history,
-    bet_top_n,
-    last_n,
-    live_prediction_cls,
-    predictor_type_cls,
-    make_fair_prediction,
-    make_rolling_frequency_prediction,
-    make_last_n_prediction,
-):
-    predictions = {}
-
-    consensus = engine.get_consensus_prediction()
-    consensus_name = consensus.predictor.value if consensus is not None else "consensus"
-    predictions[consensus_name] = _live_prediction_from_full_prediction(
-        consensus_name,
-        consensus,
-        bet_top_n,
-        live_prediction_cls,
+def _build_live_predictions(engine, history, bet_top_n, last_n):
+    from src.utils.evaluation_harness import (
+        LiveModelPrediction, make_fair_prediction, make_last_n_prediction,
+        make_rolling_frequency_prediction,
     )
-    predictions["bias"] = _live_prediction_from_full_prediction(
-        "bias",
-        engine_predictions.get(predictor_type_cls.BIAS),
-        bet_top_n,
-        live_prediction_cls,
-    )
-    predictions["fair"] = make_fair_prediction(history, bet_top_n)
-    predictions["rolling_frequency"] = make_rolling_frequency_prediction(history, bet_top_n)
-    predictions["last_n"] = make_last_n_prediction(history, last_n, bet_top_n)
-
-    return predictions
+    forecasts, _ = engine.live_forecasts()
+    for baseline in (make_fair_prediction(history, bet_top_n),
+                     make_rolling_frequency_prediction(history, bet_top_n),
+                     make_last_n_prediction(history, last_n, bet_top_n)):
+        if baseline.model not in forecasts:
+            forecasts[baseline.model] = engine.prediction_from_probabilities(
+                baseline.model, baseline.number_probs)
+    displayed = {name: _live_prediction_from_full_prediction(name, forecast, bet_top_n, LiveModelPrediction)
+                 for name, forecast in forecasts.items()}
+    return displayed, forecasts
 
 
 def _live_prediction_from_full_prediction(
@@ -374,7 +339,13 @@ def _format_live_predictions(predictions, bet_top_n):
             f"{prediction.confidence * 100:>7.2f}% {top_numbers}"
         )
 
-    return "\n".join(lines)
+    if predictions.get('bias') and predictions.get('rolling_frequency'):
+        lines.append("bias usa la misma frecuencia suavizada que rolling_frequency.")
+    if predictions.get('consensus'):
+        components = [name for name in ('bias', 'lstm', 'extra_trees') if predictions.get(name)]
+        if len(components) == 1:
+            lines.append(f"consensus repite el único componente activo ({components[0]}).")
+    return "\\n".join(lines)
 
 
 def _format_live_probabilities(predictions):
@@ -410,38 +381,26 @@ def _format_live_hits(predictions, actual, bet_top_n):
     return "\n".join(lines)
 
 
+def _print_session_accuracy(repo, session_id):
+    accuracy = repo.get_prediction_accuracy(session_id)
+    print(f"\nSesión {session_id} · {accuracy['unique_spins']} giros con pronóstico · {accuracy['total']} pronósticos")
+    if not accuracy['total']:
+        return
+    print(f"{'Modelo':<20} {'Giros':>7} {'Número':>8} {'Color':>8} {'Paridad':>8} {'Mitad':>8} {'Docena':>8} {'Columna':>8}")
+    for item in repo.db.get_predictor_stats(session_id):
+        rates = (item['accuracies'][key] for key in ('number', 'color', 'parity', 'high_low', 'dozen', 'column'))
+        print(f"{item['predictor_type']:<20} {item['total']:>7}" + ''.join(f"{rate:>8.1f}%" for rate in rates))
+
+
 def show_accuracy(args):
     from src.database import RouletteRepository
-    
+
     repo = RouletteRepository()
-    session_id = args.session_id
-    
-    accuracy = repo.get_prediction_accuracy(session_id)
-    
-    if accuracy.get("total", 0) == 0:
-        print("\n📈 No hay predicciones registradas")
-        return 0
-    
-    title = f"Sesión {session_id}" if session_id else "Todas las sesiones"
-    
-    print(f"\n{'=' * 50}")
-    print(f"📈 Precisión de Predicciones - {title}")
-    print(f"{'=' * 50}")
-    print(f"\nTotal de predicciones: {accuracy['total']}")
-    print(f"\n{'Categoría':<20} {'Aciertos':>10} {'Porcentaje':>12}")
-    print("-" * 45)
-    print(f"{'Número exacto':<20} {accuracy['number']['correct']:>10} {accuracy['number']['pct']:>11.1f}%")
-    print(f"{'Color':<20} {accuracy['color']['correct']:>10} {accuracy['color']['pct']:>11.1f}%")
-    print(f"{'Paridad':<20} {accuracy['parity']['correct']:>10} {accuracy['parity']['pct']:>11.1f}%")
-    print(f"{'Alto/Bajo':<20} {accuracy['high_low']['correct']:>10} {accuracy['high_low']['pct']:>11.1f}%")
-    print(f"{'Docena':<20} {accuracy['dozen']['correct']:>10} {accuracy['dozen']['pct']:>11.1f}%")
-    print(f"{'Columna':<20} {accuracy['column']['correct']:>10} {accuracy['column']['pct']:>11.1f}%")
-    print("-" * 45)
-    
-    print("\n💡 Valores esperados por azar:")
-    print("   Número: 2.7% | Color: 48.6% | Paridad: 48.6%")
-    print("   Alto/Bajo: 48.6% | Docena: 32.4% | Columna: 32.4%")
-    
+    sessions = [args.session_id] if args.session_id is not None else [s['id'] for s in repo.get_sessions()]
+    if not sessions:
+        print("No hay sesiones")
+    for session_id in sessions:
+        _print_session_accuracy(repo, session_id)
     return 0
 
 
@@ -469,20 +428,32 @@ def add_numbers(args):
     session_name = args.session or f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     
     sessions = repo.get_sessions()
-    session_id = None
-    
-    for s in sessions:
-        if s['name'] == session_name:
-            session_id = s['id']
-            break
-    
+    session_id = getattr(args, 'session_id', None)
+    if session_id is not None:
+        selected = next((s for s in sessions if s['id'] == session_id), None)
+        if selected is None:
+            print(f"Sesión {session_id} no encontrada")
+            return 1
+        session_name = selected['name']
+    else:
+        matches = [s for s in sessions if s['name'] == session_name]
+        if len(matches) > 1:
+            print(f"Nombre de sesión ambiguo. Usá --session-id con uno de estos ID: {[s['id'] for s in matches]}")
+            return 1
+        selected = matches[0] if matches else None
+        if selected:
+            session_id = selected['id']
+
     if session_id is None:
         session = repo.create_session_with_numbers(numbers, name=session_name)
         session_id = session.id
         print(f"✅ Sesión '{session_name}' creada con {len(numbers)} números")
     else:
-        for num in numbers:
-            repo.db.add_spin(session_id, num)
+        try:
+            repo.db.add_spins_bulk(session_id, numbers, expected_count=selected['spin_count'])
+        except ValueError as error:
+            print(f"No se guardó el lote. {error}")
+            return 1
         print(f"✅ {len(numbers)} números agregados a '{session_name}'")
     
     print(f"   Números: {numbers}")
@@ -491,53 +462,15 @@ def add_numbers(args):
 
 def import_csv_cmd(args):
     from src.database import RouletteRepository
-    
-    if not os.path.exists(args.file):
-        print(f"❌ Archivo no encontrado: {args.file}")
-        return 1
-    
-    numbers = []
-    
-    try:
-        with open(args.file, 'r', newline='', encoding='utf-8') as f:
-            first_line = f.readline().strip()
-            f.seek(0)
-            
-            try:
-                int(first_line.split(',')[0])
-                has_header = False
-            except ValueError:
-                has_header = True
-            
-            reader = csv.reader(f)
-            if has_header:
-                next(reader)
-            
-            for row in reader:
-                for val in row:
-                    val = val.strip()
-                    if val:
-                        try:
-                            num = int(val)
-                            if 0 <= num <= 36:
-                                numbers.append(num)
-                        except ValueError:
-                            pass
-    except Exception as e:
-        print(f"❌ Error leyendo archivo: {e}")
-        return 1
-    
-    if not numbers:
-        print("❌ No se encontraron números válidos en el archivo")
-        return 1
-    
+
     repo = RouletteRepository()
-    session_name = args.session or f"import_{os.path.basename(args.file)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    session = repo.create_session_with_numbers(numbers, name=session_name, source="csv_import")
-    
-    print(f"✅ {len(numbers)} números importados de {args.file}")
-    print(f"   Sesión: {session_name} (ID: {session.id})")
-    
+    try:
+        sessions = repo.import_sessions_from_csv(args.file, session_name=args.session)
+    except (OSError, ValueError) as error:
+        print(f"No se importó el CSV. {error}")
+        return 1
+    for session in sessions:
+        print(f"Sesión {session.id} · {session.name} · {repo.db.get_total_spins(session.id)} giros importados")
     return 0
 
 
@@ -547,18 +480,17 @@ def show_stats(args):
     
     repo = RouletteRepository()
     
-    if args.session:
-        numbers = repo.get_numbers_by_session(args.session)
-        title = f"Sesión {args.session}"
-    else:
-        numbers = repo.get_all_numbers()
-        title = "Todos los datos"
+    numbers = repo.get_numbers_by_session(args.session)
+    title = f"Sesión {args.session}"
     
     if not numbers:
         print("No hay datos")
         return 0
     
     analysis = full_analysis(numbers)
+    if 'error' in analysis:
+        print(f"{title} · {len(numbers)} giros. Se necesitan al menos 10 para el análisis.")
+        return 1
     
     print(f"\n{'=' * 60}")
     print(f"📊 Estadísticas: {title}")
@@ -602,29 +534,18 @@ def show_stats(args):
 
 def export_data(args):
     from src.database import RouletteRepository
-    
+
     repo = RouletteRepository()
-    
-    if args.session:
-        numbers = repo.get_numbers_by_session(args.session)
-    else:
-        numbers = repo.get_all_numbers()
-    
-    if not numbers:
-        print("No hay datos para exportar")
-        return 0
-    
     try:
-        with open(args.output, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow(['number'])
-            for num in numbers:
-                writer.writerow([num])
-        
-        print(f"✅ {len(numbers)} números exportados a {args.output}")
+        if not any(args.session is None or s['id'] == args.session for s in repo.get_sessions()):
+            print("No hay sesiones para exportar")
+            return 1
+        with atomic_text_output(args.output, protected=[repo.db.db_path], suffix='.csv') as stream:
+            count = repo.write_csv(stream, session_id=args.session)
+        print(f"{count} giros exportados a {args.output}")
         return 0
-    except Exception as e:
-        print(f"❌ Error exportando: {e}")
+    except (OSError, ValueError) as error:
+        print(f"No se exportó el CSV. {error}")
         return 1
 
 
@@ -706,12 +627,8 @@ def bias_test_cmd(args):
     
     repo = RouletteRepository()
     
-    if args.session:
-        numbers = repo.get_numbers_by_session(args.session)
-        title = f"Sesión {args.session}"
-    else:
-        numbers = repo.get_all_numbers()
-        title = "Todos los datos"
+    numbers = repo.get_numbers_by_session(args.session)
+    title = f"Sesión {args.session}"
     
     if len(numbers) < 100:
         print(f"❌ Se necesitan al menos 100 spins para análisis de sesgo (tiene {len(numbers)})")
@@ -737,7 +654,6 @@ def backtest_cmd(args):
     repo = RouletteRepository()
     
     if args.session is None:
-        from copy import copy
         outcomes = []
         for session in repo.get_sessions():
             selected = copy(args)
@@ -821,12 +737,8 @@ def metrics_cmd(args):
     
     repo = RouletteRepository()
     
-    if args.session:
-        numbers = repo.get_numbers_by_session(args.session)
-        title = f"Sesión {args.session}"
-    else:
-        numbers = repo.get_all_numbers()
-        title = "Todos los datos"
+    numbers = repo.get_numbers_by_session(args.session)
+    title = f"Sesión {args.session}"
     
     if len(numbers) < 50:
         print(f"❌ Se necesitan al menos 50 spins para métricas (tiene {len(numbers)})")
@@ -845,23 +757,9 @@ def metrics_cmd(args):
 
 def heatmaps_cmd(args):
     from src.database import RouletteRepository
-    from src.utils.heatmaps import HeatmapConfig, generate_heatmap_report
+    from src.utils.heatmaps import HeatmapConfig, generate_heatmap_report, generate_session_drift_report
 
     repo = RouletteRepository()
-
-    if args.session is None:
-        from copy import copy
-        from pathlib import Path
-        outcomes = []
-        for session in repo.get_sessions():
-            selected = copy(args)
-            selected.session = session['id']
-            selected.output_dir = str(Path(args.output_dir) / f"session_{selected.session}")
-            outcomes.append(heatmaps_cmd(selected))
-        return 0 if outcomes and any(code == 0 for code in outcomes) else 1
-    numbers = repo.get_numbers_by_session(args.session)
-    source_label = f"session {args.session}"
-
     config = HeatmapConfig(
         window_size=args.window_size,
         step_size=args.step,
@@ -872,19 +770,36 @@ def heatmaps_cmd(args):
         fdr_alpha=args.fdr_alpha,
         include_anomalies=not args.no_anomalies,
     )
-    session_numbers = None
-    if args.include_drift and not args.session:
-        session_numbers = {
-            f"{session['id']}:{session['name']}": repo.get_numbers_by_session(session["id"])
-            for session in repo.get_sessions()
-        }
+    if args.session is None:
+        sessions = repo.get_sessions()
+        codes = []
+        for session in sessions:
+            selected = copy(args)
+            selected.session = session['id']
+            selected.include_drift = False
+            selected.output_dir = str(Path(args.output_dir) / f"session_{selected.session}")
+            codes.append(heatmaps_cmd(selected))
+        if args.include_drift:
+            grouped = {f"{item['id']}:{item['name']}": repo.get_numbers_by_session(item['id'])
+                       for item in sessions}
+            drift = generate_session_drift_report(grouped, config)
+            for message in drift.warnings:
+                print(message)
+            if not drift.output_paths:
+                return 1
+            print(f"session_drift: {drift.output_paths['session_drift']}")
+        return 0 if 0 in codes else 1
+    if args.include_drift:
+        print("Usá --include-drift sin --session para comparar varias sesiones.")
+        return 1
+    numbers = repo.get_numbers_by_session(args.session)
+    source_label = f"session {args.session}"
 
     try:
         result = generate_heatmap_report(
             numbers,
             config,
             source_label=source_label,
-            session_numbers=session_numbers,
         )
     except ValueError as error:
         print(f"Heatmaps error: {error}")
@@ -941,7 +856,6 @@ def randomness_cmd(args):
 
 def monitor_cmd(args):
     import json
-    from pathlib import Path
     from src.checkpoints import atomic_save
     from src.database import RouletteRepository
     from src.datasets import dataset_manifest
@@ -957,11 +871,9 @@ def monitor_cmd(args):
             raise ValueError('Alguna sesion solicitada no existe')
         sessions = [available[session_id] for session_id in family]
         database_path = str(Path(repo.db.db_path).resolve())
-        state_path = Path(args.state)
-        if state_path.resolve() == Path(database_path):
-            raise ValueError('El estado debe usar un archivo distinto de la base de datos')
-        if args.output and Path(args.output).resolve() in (state_path.resolve(), Path(database_path)):
-            raise ValueError('El informe debe usar un archivo distinto del estado y de la base de datos')
+        state_path = validate_output(args.state, protected=[database_path])
+        if args.output:
+            validate_output(args.output, protected=[state_path, database_path], suffix='.json')
         saved = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else None
         if saved is not None and (saved.get('schema_version') != 1 or saved.get('method') != 'roulette_monitor_family_v1'
                                   or saved.get('database_path') != database_path or saved.get('sessions') != list(family)
@@ -1020,13 +932,14 @@ def monitor_cmd(args):
 def evaluate_cmd(args):
     from dataclasses import asdict
     import json
-    from pathlib import Path
     from src.database import RouletteRepository
     from src.utils.evaluation_harness import EvaluationConfig, evaluate_walk_forward, format_evaluation_report
 
-    sessions = RouletteRepository().get_evaluation_sessions()
-    if args.session is not None:
-        sessions = [session for session in sessions if session.session_id == str(args.session)]
+    repo = RouletteRepository()
+    protected = [repo.db.db_path, args.model]
+    if args.output:
+        validate_output(args.output, protected=protected, suffix='.json')
+    sessions = repo.get_evaluation_sessions(args.session)
     config = EvaluationConfig(
         training_window=args.train_window, testing_window=args.test_window,
         step_size=args.step, bet_top_n=args.bet_top_n, seed=args.seed, model_path=args.model,
@@ -1042,12 +955,13 @@ def evaluate_cmd(args):
     )
     result = evaluate_walk_forward(sessions, config)
     print(format_evaluation_report(result))
+    if not result.folds:
+        return 1
     if args.output:
-        output = Path(args.output)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps(asdict(result), indent=2, allow_nan=False), encoding='utf-8')
-        print(f'Resultados y manifiesto: {output}')
-    return 0 if result.folds else 1
+        with atomic_text_output(args.output, protected=protected, suffix='.json') as stream:
+            json.dump(asdict(result), stream, indent=2, allow_nan=False)
+        print(f'Resultados y manifiesto: {args.output}')
+    return 0
 
 
 def kelly_cmd(args):
@@ -1097,7 +1011,6 @@ def kelly_cmd(args):
 
 
 def research_cmd(args):
-    from pathlib import Path
     from src.checkpoints import atomic_save
     from src.utils.research_benchmark import ResearchConfig, run_research_benchmark, format_research_report
     try:
@@ -1127,12 +1040,8 @@ def statistics_cmd(args):
     
     repo = RouletteRepository()
     
-    if args.session:
-        numbers = repo.get_numbers_by_session(args.session)
-        title = f"Sesión {args.session}"
-    else:
-        numbers = repo.get_all_numbers()
-        title = "Todos los datos"
+    numbers = repo.get_numbers_by_session(args.session)
+    title = f"Sesión {args.session}"
     
     if len(numbers) < 100:
         print(f"❌ Se necesitan al menos 100 spins para estadísticas avanzadas (tiene {len(numbers)})")
@@ -1230,7 +1139,9 @@ Ejemplos:
     
     add_parser = subparsers.add_parser('add', help='Agregar números manualmente')
     add_parser.add_argument('numbers', nargs='+', help='Números de ruleta (0-36)')
-    add_parser.add_argument('--session', '-s', help='Nombre de sesión')
+    target = add_parser.add_mutually_exclusive_group()
+    target.add_argument('--session', '-s', help='Nombre de sesión')
+    target.add_argument('--session-id', type=int, help='ID de una sesión existente')
     
     import_parser = subparsers.add_parser('import', help='Importar desde CSV')
     import_parser.add_argument('file', help='Ruta del archivo CSV')
@@ -1360,6 +1271,22 @@ Ejemplos:
         parser.print_help()
         return 0
     
+    diagnostics = {'stats': show_stats, 'analyze': show_stats, 'bias-test': bias_test_cmd,
+                   'metrics': metrics_cmd, 'statistics': statistics_cmd}
+    if args.command in diagnostics:
+        from src.database import RouletteRepository
+        command = diagnostics[args.command]
+        if args.session is not None:
+            return command(args)
+        codes = []
+        for session in RouletteRepository().get_sessions():
+            selected = copy(args)
+            selected.session = session['id']
+            codes.append(command(selected))
+        if not codes:
+            print('No hay sesiones.')
+        return 0 if not codes or 0 in codes else 1
+
     if args.command == 'session':
         if args.session_command == 'create':
             return session_create(args)
@@ -1380,32 +1307,28 @@ Ejemplos:
         return import_csv_cmd(args)
     elif args.command in ['sessions', 'list-sessions']:
         return session_list(args)
-    elif args.command in ['stats', 'analyze']:
-        return show_stats(args)
     elif args.command == 'export':
         return export_data(args)
     elif args.command == 'clear':
         return clear_database(args)
     elif args.command == 'interactive':
         return interactive_mode(args)
-    elif args.command == 'bias-test':
-        return bias_test_cmd(args)
     elif args.command == 'backtest':
         return backtest_cmd(args)
-    elif args.command == 'metrics':
-        return metrics_cmd(args)
     elif args.command == 'heatmaps':
         return heatmaps_cmd(args)
     elif args.command == 'randomness':
         return randomness_cmd(args)
     elif args.command == 'evaluate':
-        return evaluate_cmd(args)
+        try:
+            return evaluate_cmd(args)
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"No se pudo completar la evaluación. {error}")
+            return 1
     elif args.command == 'monitor':
         return monitor_cmd(args)
     elif args.command == 'kelly':
         return kelly_cmd(args)
-    elif args.command == 'statistics':
-        return statistics_cmd(args)
     elif args.command == 'research':
         return research_cmd(args)
     else:

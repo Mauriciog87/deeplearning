@@ -2,7 +2,6 @@ from dataclasses import dataclass, field
 from typing import Dict, List
 from collections import Counter
 
-from src.utils.bias_detection import analyze_all_numbers, formal_chi_square_test
 from src.probabilities import FAIR_PROBABILITY, frequency_probabilities
 
 
@@ -46,6 +45,7 @@ class BiasAwarePredictor:
                 sample_size=sample_size,
             )
 
+        from src.utils.bias_detection import analyze_all_numbers, formal_chi_square_test
         chi_square = formal_chi_square_test(valid_history)
         if "error" in chi_square:
             return BiasAwareResult(

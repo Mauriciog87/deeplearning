@@ -58,9 +58,11 @@ class RouletteOCR:
         numbers = []
         for (bbox, text, confidence) in results:
             number = self._parse_roulette_number(text)
-            if number is not None:
-                x_pos = bbox[0][0]
-                numbers.append((number, confidence, x_pos))
+            if number is None:
+                # Dropping a malformed token can turn a gap in the sequence
+                # into an apparently valid overlap.
+                return []
+            numbers.append((number, confidence, bbox[0][0]))
         
         numbers.sort(key=lambda x: x[2])
         
@@ -74,20 +76,7 @@ class RouletteOCR:
     
     def _parse_roulette_number(self, text: str) -> Optional[int]:
         text = text.strip()
-        text = re.sub(r'[^0-9]', '', text)
-        
-        if not text:
+        if not re.fullmatch(r'[0-9]{1,2}', text):
             return None
-        
-        try:
-            number = int(text)
-            if 0 <= number <= 36:
-                return number
-            if text.startswith('0') and len(text) > 1:
-                number = int(text[1:])
-                if 0 <= number <= 36:
-                    return number
-        except ValueError:
-            pass
-        
-        return None
+        number = int(text)
+        return number if number <= 36 and text != '00' else None

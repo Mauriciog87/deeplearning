@@ -13,13 +13,10 @@ import argparse
 import os
 import numpy as np
 from collections import defaultdict
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any
 
-from src.environment import RouletteEnv
-from src.agents import (
-    GamblersFallacyAgent, HotHandAgent, MixedBehaviorAgent, 
-    RandomAgent, BetType
-)
+from src.agents.hyper_heuristic import observe_bias
+from src.episode_seeds import episode_seed, sequence_sha256, simulated_sequence
 
 
 def parse_args():
@@ -62,9 +59,24 @@ class AgentWrapper:
         self.rng = np.random.default_rng(kwargs.get('seed', 42))
         self.stake = kwargs.get('base_bet', 1.0)
     
-    def reset(self):
+        self.explore = kwargs.get('explore', False)
+        self.bias_analyzer = None
+        if self.agent_type == 'hh':
+            config = getattr(agent, 'extra', {}).get('training_config', {})
+            if config.get('bias_detection'):
+                from src.utils import WheelBiasAnalyzer
+                # The training monitor must not contribute evidence to a new evaluation.
+                self.bias_analyzer = WheelBiasAnalyzer(min_spins_for_analysis=config['bias_window'],
+                                                       stream_id='hh-evaluation', descriptive_reports=False)
+                self.agent.set_bias_detected(False)
+
+    def reset(self, policy_seed=None):
         self.bankroll = self.initial_bankroll
+        if policy_seed is not None:
+            self.rng = np.random.default_rng(policy_seed)
         if self.agent_type == 'hh' and self.agent:
+            if policy_seed is not None:
+                self.agent.rng = self.rng
             self.agent.reset_episode()
     
     def select_action(self, obs, history: List[int], action_mask):
@@ -79,7 +91,7 @@ class AgentWrapper:
                                       training=False, action_mask=action_mask)
             action = decision[0] if isinstance(decision, tuple) else decision
         elif self.agent_type == 'hh':
-            action, stake = self.agent.select_action(explore=False)
+            action, stake = self.agent.select_action(explore=self.explore)
             return action, stake
         else:
             raise ValueError(f'Unknown agent type: {self.agent_type}')
@@ -90,11 +102,16 @@ class AgentWrapper:
     def update(self, outcome: int, action: int, reward: float, terminated=False, truncated=False):
         self.bankroll += reward
         if self.agent_type == 'hh' and self.agent:
+            if self.bias_analyzer is not None:
+                observe_bias(self.agent, self.bias_analyzer, outcome)
             self.agent.update(outcome, action, reward, learn=False, terminated=terminated, truncated=truncated)
 
 
 def create_agents(args) -> List[AgentWrapper]:
     """Create all available agents."""
+    from src.agents import GamblersFallacyAgent, HotHandAgent, MixedBehaviorAgent, BetType
+    # Behavioral agents use NumPy's legacy RandomState and require a 32-bit seed.
+    behavioral_seed = episode_seed(args.seed, 'test', 0, 'agent') % (2 ** 32)
     agents = []
     
     # 1. Random Agent (baseline)
@@ -106,19 +123,19 @@ def create_agents(args) -> List[AgentWrapper]:
     # 2. Behavioral Agents
     agents.append(AgentWrapper(
         "Gambler's Fallacy", "behavioral",
-        agent=GamblersFallacyAgent(bet_type=BetType.STRAIGHT, seed=args.seed),
+        agent=GamblersFallacyAgent(bet_type=BetType.STRAIGHT, seed=behavioral_seed),
         initial_bankroll=args.initial_bankroll
     ))
     
     agents.append(AgentWrapper(
         "Hot Hand", "behavioral",
-        agent=HotHandAgent(bet_type=BetType.STRAIGHT, seed=args.seed),
+        agent=HotHandAgent(bet_type=BetType.STRAIGHT, seed=behavioral_seed),
         initial_bankroll=args.initial_bankroll
     ))
     
     agents.append(AgentWrapper(
         "Mixed Behavioral", "behavioral",
-        agent=MixedBehaviorAgent(bet_type=BetType.STRAIGHT, seed=args.seed),
+        agent=MixedBehaviorAgent(bet_type=BetType.STRAIGHT, seed=behavioral_seed),
         initial_bankroll=args.initial_bankroll
     ))
     
@@ -164,9 +181,10 @@ def create_agents(args) -> List[AgentWrapper]:
     # 5. Hyper-Heuristic Agent (if exists)
     if os.path.exists(args.hh_model):
         try:
-            from src.agents import HyperHeuristicAgent
-            
-            hh_agent = HyperHeuristicAgent.load(
+            from src.agents import DQNHyperHeuristic, HyperHeuristicAgent
+
+            hh_class = DQNHyperHeuristic if args.hh_model.endswith('.pt') else HyperHeuristicAgent
+            hh_agent = hh_class.load(
                 args.hh_model,
                 initial_bankroll=args.initial_bankroll
             )
@@ -191,13 +209,24 @@ def create_agents(args) -> List[AgentWrapper]:
     return agents
 
 
-def run_episode(agent: AgentWrapper, env, max_steps: int, seed: int = 42) -> Dict[str, Any]:
-    """Run a single episode for an agent."""
+def run_episode(agent: AgentWrapper, env, max_steps: int, seed: int = 42, *,
+                policy_seed=None, sequence=None) -> Dict[str, Any]:
+    """Replay a shared horizon. After termination the balance stays frozen at zero exposure."""
+    if max_steps < 1:
+        raise ValueError('An episode requires at least one spin')
+    if sequence is not None:
+        if len(sequence) != env.history_size + max_steps:
+            raise ValueError('Sequence must contain context followed by the entire horizon')
+        env.set_real_data(sequence)
     obs, info = env.reset(seed=seed)
-    agent.reset()
-    
-    history = list(obs['history']) if isinstance(obs, dict) else []
+    agent.reset(policy_seed)
+
+    history = list(obs['history']) if isinstance(obs, dict) else list(obs[:env.history_size])
+    observed = [int(number) for number in history]
     total_reward = 0.0
+    total_stake = 0.0
+    llh_usage = defaultdict(int)
+    llh_rewards = defaultdict(float)
     wins = 0
     losses = 0
     
@@ -206,7 +235,13 @@ def run_episode(agent: AgentWrapper, env, max_steps: int, seed: int = 42) -> Dic
         
         obs, reward, term, trunc, info = env.step(action, stake=stake)
         outcome = info['winning_number']
-        
+        observed.append(outcome)
+        total_stake += info['total_stake']
+        if agent.agent_type == 'hh':
+            llh = agent.agent.current_llh
+            llh_usage[llh] += 1
+            llh_rewards[llh] += reward
+
         agent.update(outcome, action, reward, term, trunc)
         
         history.append(outcome)
@@ -222,18 +257,40 @@ def run_episode(agent: AgentWrapper, env, max_steps: int, seed: int = 42) -> Dic
         if term or trunc or agent.bankroll <= 0:
             break
     
+    if sequence is not None and observed != list(sequence[:len(observed)]):
+        raise ValueError('The environment did not replay the declared outcomes')
+    active_steps = step + 1
+    horizon = max_steps if sequence is not None else active_steps
     return {
         'reward': total_reward,
         'wins': wins,
         'losses': losses,
         'final_bankroll': agent.bankroll,
-        'steps': step + 1,
+        'steps': active_steps,
+        'evaluated_steps': horizon,
+        'post_terminal_passes': horizon - active_steps,
+        'total_stake': total_stake,
+        'seed': seed,
+        'policy_seed': policy_seed,
+        'sequence_sha256': sequence_sha256(sequence if sequence is not None else observed),
+        'llh_usage': dict(llh_usage),
+        'llh_rewards': dict(llh_rewards),
         'bankrupt': agent.bankroll <= 0,
     }
 
 
+def replay_episode(agents, env, max_steps, seed, phase, episode):
+    """All candidates receive the same context and outcomes, including after early exit."""
+    sequence = simulated_sequence(seed, phase, episode, max_steps, env.history_size)
+    env_seed = episode_seed(seed, phase, episode)
+    policy_seed = episode_seed(seed, phase, episode, 'policy')
+    return [run_episode(agent, env, max_steps, seed=env_seed, policy_seed=policy_seed, sequence=sequence)
+            for agent in agents]
+
+
 def run_comparison(agents: List[AgentWrapper], args) -> Dict[str, List[Dict]]:
     """Run comparison across all agents."""
+    from src.environment import RouletteEnv
     env = RouletteEnv(initial_bankroll=args.initial_bankroll, bet_size=args.base_bet, max_steps=args.max_steps)
     
     results = {agent.name: [] for agent in agents}
@@ -242,8 +299,8 @@ def run_comparison(agents: List[AgentWrapper], args) -> Dict[str, List[Dict]]:
         if ep % 20 == 0:
             print(f"  Running episode {ep}/{args.episodes}...")
         
-        for agent in agents:
-            result = run_episode(agent, env, args.max_steps, seed=args.seed + ep)
+        episode_results = replay_episode(agents, env, args.max_steps, args.seed, 'test', ep - 1)
+        for agent, result in zip(agents, episode_results):
             results[agent.name].append(result)
     
     return results
@@ -273,22 +330,29 @@ def print_results(results: Dict[str, List[Dict]], args):
         bankrupts = sum(1 for r in agent_results if r['bankrupt'])
         profitable = sum(1 for r in agent_results if r['reward'] > 0)
         
+        bets = total_wins + total_losses
         stats = {
             'name': agent_name,
             'avg_reward': np.mean(rewards),
             'std_reward': np.std(rewards),
             'avg_bankroll': np.mean(bankrolls),
-            'win_rate': total_wins / max(1, total_wins + total_losses) * 100,
+            'win_rate': f'{total_wins / bets:.1%}' if bets else 'N/A',
             'bankrupt_rate': bankrupts / len(agent_results) * 100,
             'profitable_rate': profitable / len(agent_results) * 100,
         }
         agent_stats.append(stats)
         
         print(f"{agent_name:<20} | {stats['avg_reward']:>+12.2f} | "
-              f"${stats['avg_bankroll']:>13.2f} | {stats['win_rate']:>9.1f}% | "
+              f"${stats['avg_bankroll']:>13.2f} | {stats['win_rate']:>10} | "
               f"{stats['bankrupt_rate']:>9.1f}% | {stats['profitable_rate']:>9.1f}%")
     
     print("-" * 90)
+    print("Each episode shares its full horizon. Remaining spins after termination count as PASS.")
+    for name, rows in results.items():
+        passive = sum(row['post_terminal_passes'] for row in rows)
+        total = sum(row['evaluated_steps'] for row in rows)
+        stake = sum(row['total_stake'] for row in rows)
+        print(f"  {name:<20} | active spins {total-passive}/{total} | staked {stake:.2f}")
     
     # Find best agent
     best_by_reward = max(agent_stats, key=lambda x: x['avg_reward'])
@@ -318,7 +382,8 @@ def main():
     from src.console import configure_console
     configure_console()
     args = parse_args()
-    np.random.seed(args.seed)
+    if args.episodes < 1 or args.max_steps < 1:
+        raise ValueError('Episode and step counts must be positive')
     
     print("=" * 70)
     print("🎰 RL Roulette - Agent Comparison")

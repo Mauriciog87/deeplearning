@@ -68,6 +68,9 @@ CREATE INDEX idx_spins_session
 CREATE INDEX idx_spins_timestamp 
             ON spins(timestamp)
         ;
+CREATE INDEX idx_spins_chronology ON spins(session_id, timestamp, id);
+CREATE INDEX idx_pending_predictions
+            ON predictions(session_id, context_count, predictor_type) WHERE status='pending';
 CREATE INDEX idx_predictions_session 
             ON predictions(session_id)
         ;

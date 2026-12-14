@@ -2,9 +2,9 @@ from typing import Dict, List, Tuple, Optional, Any
 from dataclasses import dataclass
 import numpy as np
 from collections import Counter
-from scipy import stats as scipy_stats
-from scipy.spatial.distance import jensenshannon
-from scipy.stats import wasserstein_distance, entropy
+from src.settlement import validate_number
+from src.utils.multiple_testing import false_discovery_control
+from src.utils.randomization import uniformity_test
 
 
 FAIR_DISTRIBUTION = np.array([1/37] * 37)
@@ -18,6 +18,10 @@ class DistributionComparison:
     total_variation: float  # Total Variation Distance
     chi_square_distance: float  # Chi-square distance
     hellinger: float  # Hellinger distance
+    counts: tuple[int, ...] = ()
+    uniformity_chi_square: Optional[float] = None
+    uniformity_p_value: Optional[float] = None
+    uniformity_method: Optional[str] = None
 
 
 @dataclass
@@ -29,6 +33,9 @@ class DensityRatioResult:
     log_density_ratio: float  # log(observed / expected)
     is_overrepresented: bool
     deviation_sigma: float  # Standard deviations from expected
+    count: int = 0
+    p_value: Optional[float] = None
+    q_value: Optional[float] = None
 
 
 def compute_empirical_distribution(numbers: List[int]) -> np.ndarray:
@@ -37,7 +44,7 @@ def compute_empirical_distribution(numbers: List[int]) -> np.ndarray:
     
     Returns array of length 37 with probabilities for each number.
     """
-    if not numbers:
+    if not len(numbers):
         return FAIR_DISTRIBUTION.copy()
     
     counter = Counter(numbers)
@@ -68,7 +75,8 @@ def jensen_shannon_divergence(
     p = p / p.sum()
     q = q / q.sum()
     
-    return float(jensenshannon(p, q) ** 2)
+    midpoint = (p + q) / 2
+    return max(0.0, float(np.sum(p * np.log(p / midpoint) + q * np.log(q / midpoint))) / 2)
 
 
 def compute_wasserstein(
@@ -83,14 +91,13 @@ def compute_wasserstein(
     
     From Merchie (2018) thesis.
     """
-    support = np.arange(37)
-    
     p = np.clip(p, 1e-10, 1)
     q = np.clip(q, 1e-10, 1)
     p = p / p.sum()
     q = q / q.sum()
     
-    return float(wasserstein_distance(support, support, p, q))
+    # The support here consists of consecutive integers with spacing one.
+    return float(np.sum(np.abs(np.cumsum(p - q)[:-1])))
 
 
 def kl_divergence(
@@ -109,7 +116,7 @@ def kl_divergence(
     p = p / p.sum()
     q = q / q.sum()
     
-    return float(entropy(p, q))
+    return max(0.0, float(np.sum(p * np.log(p / q))))
 
 
 def total_variation_distance(
@@ -164,13 +171,14 @@ def hellinger_distance(
     return float(np.sqrt(0.5 * np.sum((np.sqrt(p) - np.sqrt(q)) ** 2)))
 
 
-def compare_to_fair(numbers: List[int]) -> DistributionComparison:
+def compare_to_fair(numbers: List[int], *, resamples=9999, seed=42) -> DistributionComparison:
     """
     Compare observed distribution to fair (uniform) distribution.
     
     Returns all distance metrics from Merchie (2018) thesis.
     """
     observed = compute_empirical_distribution(numbers)
+    statistic, p_value, method = uniformity_test(numbers, resamples=resamples, seed=seed)
     
     return DistributionComparison(
         jsd=jensen_shannon_divergence(observed, FAIR_DISTRIBUTION),
@@ -178,7 +186,9 @@ def compare_to_fair(numbers: List[int]) -> DistributionComparison:
         kl_divergence=kl_divergence(observed, FAIR_DISTRIBUTION),
         total_variation=total_variation_distance(observed, FAIR_DISTRIBUTION),
         chi_square_distance=chi_square_distance(observed, FAIR_DISTRIBUTION),
-        hellinger=hellinger_distance(observed, FAIR_DISTRIBUTION)
+        hellinger=hellinger_distance(observed, FAIR_DISTRIBUTION),
+        counts=tuple(np.bincount(numbers, minlength=37).tolist()),
+        uniformity_chi_square=statistic, uniformity_p_value=p_value, uniformity_method=method,
     )
 
 
@@ -252,37 +262,44 @@ def compute_density_ratios(
 
 def find_anomalous_numbers(
     numbers: List[int],
-    sigma_threshold: float = 2.0
-) -> Dict[str, List[DensityRatioResult]]:
-    """
-    Find numbers that deviate significantly from expected.
-    
-    Returns numbers that are more than sigma_threshold standard deviations
-    away from expected probability.
-    
-    From Merchie (2018) anomaly detection methodology.
-    """
+    sigma_threshold: float = 2.0,
+    *,
+    alpha: float = 0.05,
+) -> Dict[str, Any]:
+    """Test the 37 pockets jointly at a fixed sample size using two-sided binomial p-values."""
+    if not len(numbers) or not np.isfinite(sigma_threshold) or sigma_threshold < 0 or not 0 < alpha < 1:
+        raise ValueError("Check the sample, nonnegative finite sigma threshold and FDR alpha")
+    counts = Counter(validate_number(number) for number in numbers)
     ratios = compute_density_ratios(numbers)
-    
-    overrepresented = [
-        r for r in ratios 
-        if r.deviation_sigma > sigma_threshold
-    ]
-    
-    underrepresented = [
-        r for r in ratios 
-        if r.deviation_sigma < -sigma_threshold
-    ]
-    
-    overrepresented.sort(key=lambda x: x.deviation_sigma, reverse=True)
-    underrepresented.sort(key=lambda x: x.deviation_sigma)
-    
-    return {
-        "overrepresented": overrepresented,
-        "underrepresented": underrepresented,
+    result = {
         "threshold_sigma": sigma_threshold,
-        "total_anomalies": len(overrepresented) + len(underrepresented)
+        "descriptive_outliers": [r.number for r in ratios if abs(r.deviation_sigma) > sigma_threshold],
+        "alpha": alpha,
+        "sample_size": len(numbers),
     }
+    try:
+        from scipy.stats import binomtest
+    except ModuleNotFoundError as error:
+        if error.name != 'scipy':
+            raise
+        return dict(result, available=False, total_anomalies=None, tests=[],
+                    overrepresented=[], underrepresented=[])
+    by_count = {count: float(binomtest(count, len(numbers), 1 / 37).pvalue)
+                for count in {counts[i] for i in range(37)}}
+    p_values = [by_count[counts[r.number]] for r in ratios]
+    adjusted, rejected = false_discovery_control(p_values, alpha, method='by')
+    overrepresented, underrepresented = [], []
+    for ratio, p_value, q_value, reject in zip(ratios, p_values, adjusted, rejected):
+        ratio.count = counts[ratio.number]
+        ratio.p_value = p_value
+        ratio.q_value = q_value
+        if reject:
+            group = overrepresented if ratio.is_overrepresented else underrepresented
+            group.append(ratio)
+    overrepresented.sort(key=lambda x: -x.deviation_sigma)
+    underrepresented.sort(key=lambda x: x.deviation_sigma)
+    return dict(result, available=True, total_anomalies=sum(rejected), tests=ratios,
+                overrepresented=overrepresented, underrepresented=underrepresented)
 
 
 def rolling_jsd(
@@ -360,78 +377,50 @@ def compute_stability_score(
         "max_jsd": np.max(jsd_values),
         "num_windows": num_windows,
         "window_size": window_size,
-        "interpretation": "stable" if np.mean(jsd_values) < 0.01 else "variable"
+        "interpretation": "Descriptive pairwise window distances"
     }
 
 
 def format_distribution_report(comparison: DistributionComparison) -> str:
-    """Format distribution comparison for display."""
+    """Display distances separately from a fixed-sample uniformity test, if present."""
     lines = [
-        "═" * 50,
-        "📊 DISTRIBUTION COMPARISON",
-        "═" * 50,
-        "",
-        f"Jensen-Shannon Divergence:  {comparison.jsd:.6f}",
-        f"Wasserstein Distance:       {comparison.wasserstein:.6f}",
-        f"KL Divergence:              {comparison.kl_divergence:.6f}",
-        f"Total Variation:            {comparison.total_variation:.6f}",
-        f"Chi-Square Distance:        {comparison.chi_square_distance:.6f}",
-        f"Hellinger Distance:         {comparison.hellinger:.6f}",
-        "",
-        "─" * 50,
-        "📖 INTERPRETATION",
-        "─" * 50,
+        "DISTRIBUTION COMPARISON",
+        "Descriptive distances",
+        f"Jensen-Shannon divergence   {comparison.jsd:.6f}",
+        f"Wasserstein distance        {comparison.wasserstein:.6f}",
+        f"KL divergence               {comparison.kl_divergence:.6f}",
+        f"Total variation             {comparison.total_variation:.6f}",
+        f"Chi-square distance         {comparison.chi_square_distance:.6f}",
+        f"Hellinger distance          {comparison.hellinger:.6f}",
     ]
-    
-    if comparison.jsd < 0.001:
-        lines.append("✅ Distribution is very close to fair")
-    elif comparison.jsd < 0.01:
-        lines.append("⚠️  Small deviation from fair distribution")
-    elif comparison.jsd < 0.05:
-        lines.append("⚠️  Moderate deviation - possible bias")
-    else:
-        lines.append("🚨 Large deviation - significant bias detected")
-    
-    if comparison.wasserstein > 0.5:
-        lines.append("🎯 Wasserstein suggests concentrated bias on specific numbers")
-    
-    lines.append("═" * 50)
-    
+    if comparison.uniformity_p_value is not None:
+        lines.extend([
+            "",
+            f"Uniformity over 37 pockets, n={sum(comparison.counts)}",
+            f"{comparison.uniformity_method}, chi-square={comparison.uniformity_chi_square:.4f}, "
+            f"p={comparison.uniformity_p_value:.6g}",
+            "Counts for pockets 0 through 36",
+            " ".join(map(str, comparison.counts)),
+            "This test assumes a fixed sample of independent spins. Use monitor for repeated checks.",
+        ])
     return "\n".join(lines)
 
 
 def format_anomaly_report(anomalies: Dict[str, Any]) -> str:
-    """Format anomaly detection results for display."""
+    if not anomalies['available']:
+        return "Pruebas individuales no disponibles. Se requiere SciPy para el test binomial exacto."
     lines = [
-        "═" * 50,
-        "🔍 ANOMALY DETECTION REPORT",
-        "═" * 50,
-        f"Threshold: {anomalies['threshold_sigma']}σ",
-        f"Total anomalies found: {anomalies['total_anomalies']}",
-        "",
+        "POCKET TESTS",
+        f"Two-sided exact binomial tests with Benjamini-Yekutieli correction across 37 pockets "
+        f"(FDR={anomalies['alpha']:.1%}, n={anomalies['sample_size']})",
+        f"Adjusted rejections   {anomalies['total_anomalies']}",
+        f"Descriptive only      {len(anomalies['descriptive_outliers'])} pockets beyond "
+        f"{anomalies['threshold_sigma']:g} standard deviations",
     ]
-    
-    if anomalies["overrepresented"]:
-        lines.append("🔥 OVERREPRESENTED (hot numbers):")
-        lines.append("-" * 40)
-        for r in anomalies["overrepresented"][:10]:
-            lines.append(
-                f"  #{r.number:2d}: {r.observed_prob*100:.2f}% "
-                f"(expected {r.expected_prob*100:.2f}%) "
-                f"[{r.deviation_sigma:+.2f}σ]"
-            )
-    
-    if anomalies["underrepresented"]:
-        lines.append("")
-        lines.append("❄️  UNDERREPRESENTED (cold numbers):")
-        lines.append("-" * 40)
-        for r in anomalies["underrepresented"][:10]:
-            lines.append(
-                f"  #{r.number:2d}: {r.observed_prob*100:.2f}% "
-                f"(expected {r.expected_prob*100:.2f}%) "
-                f"[{r.deviation_sigma:+.2f}σ]"
-            )
-    
-    lines.append("═" * 50)
-    
+    for group in ('overrepresented', 'underrepresented'):
+        if anomalies[group]:
+            lines.append(group.capitalize())
+        for r in anomalies[group]:
+            lines.append(f"  #{r.number:2d}  count={r.count}  observed={r.observed_prob:.2%}  "
+                         f"z={r.deviation_sigma:+.2f}  p={r.p_value:.6g}  q={r.q_value:.6g}")
     return "\n".join(lines)

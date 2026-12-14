@@ -55,7 +55,7 @@ def main():
             torch.testing.assert_close(restored_agent.q_network.state_dict()[key], value, rtol=0, atol=0)
     if args.capture_import:
         from importlib import import_module
-        for module in ('src.capture.roulette_monitor', 'src.gui.app', 'easyocr', 'torchvision'):
+        for module in ('src.capture.roulette_monitor', 'src.gui.app', 'easyocr', 'torchvision', 'mss', 'pyautogui'):
             import_module(module)
     print(json.dumps({'device': str(agent.device), 'torch': torch.__version__,
                       'cuda_runtime': torch.version.cuda, 'lstm_fit': True,

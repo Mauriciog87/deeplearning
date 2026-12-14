@@ -2,9 +2,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import matplotlib.pyplot as plt
 import numpy as np
-from scipy.stats import binomtest
 
 from src.utils.multiple_testing import false_discovery_control
 from src.settlement import validate_number
@@ -271,6 +269,41 @@ def build_session_drift_matrix(
     return matrix, labels, results
 
 
+def generate_session_drift_report(session_numbers, active_config, source_label="all sessions"):
+    """Compare complete sessions without treating their boundary as a transition."""
+    output_dir = Path(active_config.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result = HeatmapResult(total_spins=sum(map(len, session_numbers.values())), source_label=source_label)
+    if session_numbers:
+        drift_matrix, drift_labels, drift_results = build_session_drift_matrix(session_numbers)
+        skipped = [
+            label
+            for label, values in session_numbers.items()
+            if len(clean_numbers(values)) < MIN_STATIC_SPINS
+        ]
+        if skipped:
+            result.warnings.append(
+                "Skipped drift sessions with fewer than "
+                f"{MIN_STATIC_SPINS} spins: {', '.join(skipped)}"
+            )
+        if drift_matrix.shape[0] >= 2:
+            drift_path = output_dir / "session_drift_heatmap.png"
+            _plot_matrix_heatmap(
+                drift_matrix,
+                drift_labels,
+                drift_labels,
+                f"Session drift heatmap - {source_label}",
+                drift_path,
+                active_config,
+                colorbar_label="Feature distance",
+            )
+            result.output_paths["session_drift"] = str(drift_path)
+            result.drift_results = drift_results
+        elif len(session_numbers) > 0:
+            result.warnings.append("Need at least 2 valid sessions for drift heatmap")
+    return result
+
+
 def generate_heatmap_report(
     numbers: List[int],
     config: Optional[HeatmapConfig] = None,
@@ -336,32 +369,10 @@ def generate_heatmap_report(
         result.output_paths["anomaly_summary"] = str(anomaly_path)
 
     if session_numbers:
-        drift_matrix, drift_labels, drift_results = build_session_drift_matrix(session_numbers)
-        skipped = [
-            label
-            for label, values in session_numbers.items()
-            if len(clean_numbers(values)) < MIN_STATIC_SPINS
-        ]
-        if skipped:
-            result.warnings.append(
-                "Skipped drift sessions with fewer than "
-                f"{MIN_STATIC_SPINS} spins: {', '.join(skipped)}"
-            )
-        if drift_matrix.shape[0] >= 2:
-            drift_path = output_dir / "session_drift_heatmap.png"
-            _plot_matrix_heatmap(
-                drift_matrix,
-                drift_labels,
-                drift_labels,
-                f"Session drift heatmap - {source_label}",
-                drift_path,
-                active_config,
-                colorbar_label="Feature distance",
-            )
-            result.output_paths["session_drift"] = str(drift_path)
-            result.drift_results = drift_results
-        elif len(session_numbers) > 0:
-            result.warnings.append("Need at least 2 valid sessions for drift heatmap")
+        drift = generate_session_drift_report(session_numbers, active_config, source_label)
+        result.output_paths.update(drift.output_paths)
+        result.drift_results = drift.drift_results
+        result.warnings.extend(drift.warnings)
 
     number_matrix, window_labels = build_rolling_number_residuals(
         valid_numbers,
@@ -483,6 +494,7 @@ def _maybe_anomaly(
     z_score = (observed_rate - expected_rate) / standard_error
     if not include_all and abs(z_score) < z_threshold:
         return []
+    from scipy.stats import binomtest
     return [HeatmapAnomaly(
         number=number,
         feature=feature,
@@ -615,6 +627,7 @@ def _plot_table_heatmap(
     output_path: Path,
     config: HeatmapConfig,
 ) -> None:
+    import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(13, 4))
     masked = np.ma.masked_invalid(matrix)
     limit = _color_limit(matrix)
@@ -650,6 +663,7 @@ def _plot_matrix_heatmap(
 ) -> None:
     height = max(3.5, min(12.0, 0.28 * max(1, len(y_labels)) + 2.0))
     width = max(8.0, min(18.0, 0.45 * max(1, len(x_labels)) + 4.0))
+    import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(width, height))
     limit = _color_limit(matrix)
     image = ax.imshow(matrix, cmap="coolwarm", vmin=-limit, vmax=limit, aspect="auto")
@@ -682,6 +696,7 @@ def _color_limit(matrix: np.ndarray) -> float:
 
 
 def _save_figure(fig, output_path: Path, config: HeatmapConfig) -> None:
+    import matplotlib.pyplot as plt
     fig.savefig(output_path, dpi=config.dpi, bbox_inches="tight")
     if config.show:
         plt.show()

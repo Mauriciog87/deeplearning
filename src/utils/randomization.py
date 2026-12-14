@@ -1,5 +1,4 @@
 import numpy as np
-from scipy import stats
 
 
 def categorical_goodness_of_fit(counts, probabilities, resamples=9999, seed=42):
@@ -15,7 +14,14 @@ def categorical_goodness_of_fit(counts, probabilities, resamples=9999, seed=42):
     expected = counts.sum() * probabilities
     statistic = float(np.sum((counts - expected) ** 2 / expected))
     if np.all(expected >= 5):
-        return statistic, float(stats.chi2.sf(statistic, len(counts) - 1)), 'chi-square asymptotic'
+        try:
+            from scipy import stats
+        except ModuleNotFoundError as error:
+            if error.name != 'scipy':
+                raise
+            # The same multinomial simulation is valid for dense tables too.
+        else:
+            return statistic, float(stats.chi2.sf(statistic, len(counts) - 1)), 'chi-square asymptotic'
     rng = np.random.default_rng(seed)
     simulated = rng.multinomial(int(counts.sum()), probabilities, size=resamples)
     values = np.sum((simulated - expected) ** 2 / expected, axis=1)

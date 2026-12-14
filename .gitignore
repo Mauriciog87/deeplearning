@@ -37,6 +37,10 @@ data/*.db
 data/*.sqlite
 data/*.db3
 data/capture_preview.png
+data/capture_config.local.json
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
 data/*.sql
 data/*.dump
 !data/roulette_dump.sql
@@ -44,8 +48,11 @@ data/*.dump
 # Documentation folder
 docs/
 
-# Ignore GitHub folder (workflows and instructions not tracked in this repo)
-.github/
+# Track the verification workflow only.
+.github/*
+!.github/workflows/
+.github/workflows/*
+!.github/workflows/checks.yml
 
 # Dump files and config snapshots
 *.dump

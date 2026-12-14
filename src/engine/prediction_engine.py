@@ -226,6 +226,16 @@ class PredictionEngine:
                 }
             return dict(self._pending_predictions)
 
+    def live_forecasts(self):
+        """One snapshot for both the displayed predictions and the session ledger."""
+        with self.training_lock:
+            predictions = self.predict_all()
+            primary = self.get_consensus_prediction(predictions)
+            emitted = {kind.value: prediction for kind, prediction in predictions.items()
+                       if prediction is not None}
+            emitted[primary.predictor.value] = primary
+            return emitted, primary
+
     def get_consensus_prediction(self, predictions=None):
         predictions = self.predict_all() if predictions is None else predictions
         valid = [prediction for kind, prediction in predictions.items()

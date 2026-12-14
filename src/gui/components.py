@@ -30,7 +30,8 @@ class SessionPanel(ctk.CTkFrame):
         )
         self.title_label.grid(row=0, column=0, columnspan=4, padx=10, pady=(10, 5), sticky="w")
         
-        session_names = [s.get("name", f"Session {s.get('id', '?')}") for s in sessions]
+        self._session_ids = {self.label(s): s['id'] for s in sessions}
+        session_names = list(self._session_ids)
         self.session_var = ctk.StringVar(value=session_names[0] if session_names else "No sessions")
         
         self.session_dropdown = ctk.CTkOptionMenu(
@@ -75,9 +76,16 @@ class SessionPanel(ctk.CTkFrame):
         )
         self.info_label.grid(row=2, column=0, columnspan=4, padx=10, pady=(0, 10), sticky="w")
     
+    @staticmethod
+    def label(session):
+        return f"#{session['id']} · {session['name']}"
+
+    def selected_id(self):
+        return self._session_ids.get(self.session_var.get())
+
     def _on_session_selected(self, choice: str):
-        if self.on_session_change:
-            self.on_session_change(choice)
+        if self.on_session_change and choice in self._session_ids:
+            self.on_session_change(self._session_ids[choice])
     
     def _on_new_clicked(self):
         if self.on_new_session:
@@ -92,10 +100,10 @@ class SessionPanel(ctk.CTkFrame):
             self.on_delete_session()
     
     def update_sessions(self, sessions: List[Dict]):
-        session_names = [s.get("name", f"Session {s.get('id', '?')}") for s in sessions]
+        self._session_ids = {self.label(s): s['id'] for s in sessions}
+        session_names = list(self._session_ids)
         self.session_dropdown.configure(values=session_names if session_names else ["No sessions"])
-        if session_names:
-            self.session_var.set(session_names[0])
+        self.session_var.set(session_names[0] if session_names else "No sessions")
     
     def set_spin_count(self, count: int):
         self.info_label.configure(text=f"{count} spins")
@@ -159,9 +167,8 @@ class NumberInputPanel(ctk.CTkFrame):
             pass
     
     def update_last_numbers(self, numbers: List[int]):
-        if numbers:
-            display = ", ".join(str(n) for n in numbers[-5:])
-            self.last_numbers_label.configure(text=f"Last: {display}")
+        display = ", ".join(str(n) for n in numbers[-5:]) or "--"
+        self.last_numbers_label.configure(text=f"Last: {display}")
 
 
 class PredictionDisplay(ctk.CTkFrame):

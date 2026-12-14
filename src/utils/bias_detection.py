@@ -19,10 +19,11 @@ physical biases can still occur due to:
 """
 
 import numpy as np
-from scipy import stats
+from numbers import Integral
 from .randomization import categorical_goodness_of_fit, uniformity_test
 from .multiple_testing import false_discovery_control
 from .sequential_inference import MonitoringBudget, MultinomialMonitor
+from .temporal_statistics import binary_runs_test
 from ..settlement import validate_number
 from typing import List, Dict, Tuple, Optional, Set
 from collections import Counter
@@ -252,16 +253,8 @@ def runs_test(spin_data: List[int], threshold: int = 18) -> BiasResult:
             interpretation="Not enough data for runs test"
         )
     
-    # Count runs
-    n_runs = 1
-    for i in range(1, len(binary)):
-        if binary[i] != binary[i-1]:
-            n_runs += 1
-    
-    # Calculate expected runs and variance
     n1 = sum(binary)
     n0 = len(binary) - n1
-    n = len(binary)
     
     if n1 == 0 or n0 == 0:
         return BiasResult(
@@ -273,15 +266,9 @@ def runs_test(spin_data: List[int], threshold: int = 18) -> BiasResult:
             interpretation="Cannot perform runs test - all values identical"
         )
     
-    expected_runs = 1 + (2 * n1 * n0) / n
-    variance = (2 * n1 * n0 * (2 * n1 * n0 - n)) / (n**2 * (n - 1))
-    
-    if variance <= 0:
-        variance = 0.001  # Avoid division by zero
-    
-    # Z-score
-    z = (n_runs - expected_runs) / np.sqrt(variance)
-    p_value = 2 * (1 - stats.norm.cdf(abs(z)))  # Two-tailed
+    test = binary_runs_test(binary)
+    n_runs, expected_runs = test['runs'], test['expected_runs']
+    z, p_value = test['z_score'], test['p_value']
     
     bias_level = classify_bias(p_value)
     
@@ -298,14 +285,15 @@ def runs_test(spin_data: List[int], threshold: int = 18) -> BiasResult:
         bias_level=bias_level,
         details={
             "observed_runs": n_runs,
+            "method": test['method'],
             "expected_runs": expected_runs,
             "z_score": z,
             "n_high": n1,
             "n_low": n0,
-            "pattern": pattern if bias_level != BiasLevel.NONE else "random"
+            "pattern": pattern if p_value < .05 else "inconclusive"
         },
         interpretation=f"Z = {z:.2f}, p = {p_value:.4f}. "
-                       f"{'Detected ' + pattern if bias_level != BiasLevel.NONE else 'Sequence appears random'}"
+                       f"{'Detected ' + pattern if p_value < .05 else 'Runs test did not reject at 5%'}"
     )
 
 
@@ -319,8 +307,9 @@ def color_bias_test(spin_data: List[int]) -> BiasResult:
     Returns:
         BiasResult for color analysis
     """
-    from ..environment.roulette_env import RED_NUMBERS, BLACK_NUMBERS
+    from .analysis import RED_NUMBERS, BLACK_NUMBERS
     
+    spin_data = [validate_number(number) for number in spin_data]
     red_count = sum(1 for n in spin_data if n in RED_NUMBERS)
     black_count = sum(1 for n in spin_data if n in BLACK_NUMBERS)
     green_count = sum(1 for n in spin_data if n == 0)
@@ -332,9 +321,7 @@ def color_bias_test(spin_data: List[int]) -> BiasResult:
     expected_green = n * 1 / 37
     
     observed = np.array([red_count, black_count, green_count])
-    expected = np.array([expected_red, expected_black, expected_green])
-    
-    chi2, p_value = stats.chisquare(observed, expected)
+    chi2, p_value, method = categorical_goodness_of_fit(observed, np.array([18, 18, 1]) / 37)
     
     bias_level = classify_bias(p_value)
     
@@ -348,6 +335,7 @@ def color_bias_test(spin_data: List[int]) -> BiasResult:
         bias_level=bias_level,
         details={
             "red_count": red_count,
+            "method": method,
             "black_count": black_count,
             "green_count": green_count,
             "expected_red": expected_red,
@@ -379,6 +367,10 @@ def neighbor_clustering_test(
         BiasResult for clustering analysis
     """
     from ..utils.near_miss import get_wheel_distance
+
+    if isinstance(max_distance, bool) or not isinstance(max_distance, Integral) or not 0 <= max_distance <= 18:
+        raise ValueError('Wheel distance must be an integer from 0 to 18')
+    spin_data = [validate_number(number) for number in spin_data]
     
     if len(spin_data) < 2:
         return BiasResult(
@@ -390,35 +382,14 @@ def neighbor_clustering_test(
             interpretation="Not enough data"
         )
     
-    # Count near-consecutive pairs
-    near_pairs = 0
-    total_pairs = len(spin_data) - 1
-    distances = []
+    distances = [get_wheel_distance(a, b) for a, b in zip(spin_data, spin_data[1:])]
+    near_pairs = sum(distance <= max_distance for distance in distances)
+    total_pairs = len(distances)
+    # Include the original pocket (distance zero) and both directions.
+    expected_prob = (2 * max_distance + 1) / 37
     
-    for i in range(total_pairs):
-        dist = get_wheel_distance(spin_data[i], spin_data[i+1])
-        if dist >= 0:
-            distances.append(dist)
-            if dist <= max_distance:
-                near_pairs += 1
-    
-    if not distances:
-        return BiasResult(
-            test_name="Neighbor Clustering Test",
-            statistic=0,
-            p_value=1.0,
-            bias_level=BiasLevel.NONE,
-            details={"error": "No valid pairs"},
-            interpretation="Could not compute distances"
-        )
-    
-    # Expected probability of being within max_distance
-    # On a 37-number wheel, max_distance of 3 means 6 neighbors out of 36 = 6/36
-    expected_prob = (2 * max_distance) / 36
-    expected_near = total_pairs * expected_prob
-    
-    # Binomial test (using newer API)
-    result = stats.binomtest(near_pairs, total_pairs, expected_prob, alternative='two-sided')
+    from scipy.stats import binomtest
+    result = binomtest(near_pairs, total_pairs, expected_prob, alternative='two-sided')
     p_value = result.pvalue
     
     # Effect size
@@ -765,13 +736,7 @@ def formal_chi_square_test(
     
     n = len(spin_data)
     counter = Counter(spin_data)
-    expected = n / 37
-    
-    chi_sq = sum(
-        ((counter.get(i, 0) - expected) ** 2) / expected
-        for i in range(37)
-    )
-    
+    from scipy import stats
     df = 36
     
     critical_95 = stats.chi2.ppf(0.95, df)  # ~50.998
